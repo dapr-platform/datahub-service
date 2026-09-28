@@ -21,6 +21,9 @@ type Config struct {
 	SSORedirectURI   string // 不要带 #，例如 https://sjdz.menghaikechuang.com/datahub/
 	SSOLogoutCallURL string
 
+	// SSOBypassKey 浏览器 URL 带 key=<密钥> 时跳过自动跳转统一认证，走本地账密登录
+	SSOBypassKey string
+
 	// 用户主数据拉取（不做组织同步、不做中心推送）
 	UserSyncEnabled  bool
 	UserSyncSM4Key   string
@@ -84,6 +87,7 @@ func LoadConfig() Config {
 		SSOSecretKey:     envOr("SSO_SECRET_KEY", ""),
 		SSORedirectURI:   NormalizeRedirectURI(envOr("SSO_REDIRECT_URI", "https://sjdz.menghaikechuang.com/datahub/")),
 		SSOLogoutCallURL: envOr("SSO_LOGOUT_CALL_URL", ""),
+		SSOBypassKey:     envOr("SSO_BYPASS_KEY", ""),
 
 		UserSyncEnabled:  envBool("USER_SYNC_ENABLED", false),
 		UserSyncSM4Key:   envOr("USER_SYNC_SM4_KEY", ""),

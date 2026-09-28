@@ -153,8 +153,8 @@ func initServices() {
 		}
 	}
 
-	// 初始化数据源
-	initializeDataSources()
+	// 异步初始化数据源：外部数据源不可达时每个会等待连接超时，同步执行会阻塞 HTTP 服务启动并导致健康检查失败
+	go initializeDataSources()
 
 	// 重置运行中的任务状态（程序重启会中断正在执行的任务）
 	resetRunningTasksOnStartup()

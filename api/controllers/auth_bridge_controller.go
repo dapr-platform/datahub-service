@@ -5,8 +5,10 @@
 package controllers
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"datahub-service/service/authbridge"
 
@@ -30,7 +32,7 @@ func NewAuthBridgeController() *AuthBridgeController {
 	}
 }
 
-// Status 返回 SSO / 用户同步状态
+// Status 返回 SSO / 用户同步状态；可选 query key= 校验是否绕过自动 SSO
 func (c *AuthBridgeController) Status(w http.ResponseWriter, r *http.Request) {
 	syncSvc := authbridge.GetGlobalUserSyncService()
 	userSyncEnabled := c.cfg.UserSyncEnabled
@@ -38,14 +40,26 @@ func (c *AuthBridgeController) Status(w http.ResponseWriter, r *http.Request) {
 	if syncSvc != nil {
 		last = syncSvc.LastResult()
 	}
+	bypassConfigured := strings.TrimSpace(c.cfg.SSOBypassKey) != ""
+	provided := strings.TrimSpace(r.URL.Query().Get("key"))
+	bypassed := false
+	if bypassConfigured && provided != "" {
+		want := []byte(c.cfg.SSOBypassKey)
+		got := []byte(provided)
+		if len(want) == len(got) && subtle.ConstantTimeCompare(want, got) == 1 {
+			bypassed = true
+		}
+	}
 	render.JSON(w, r, SuccessResponse("ok", map[string]interface{}{
-		"sso_enabled":       c.cfg.SSOEnabled,
-		"sso_auth_url":      c.cfg.SSOAuthURL,
-		"sso_client":        c.cfg.SSOClient,
-		"sso_redirect":      c.cfg.SSORedirectURI,
-		"sso_server_url":    c.cfg.SSOServerURL,
-		"user_sync_enabled": userSyncEnabled,
-		"user_sync_last":    last,
+		"sso_enabled":           c.cfg.SSOEnabled,
+		"sso_auth_url":          c.cfg.SSOAuthURL,
+		"sso_client":            c.cfg.SSOClient,
+		"sso_redirect":          c.cfg.SSORedirectURI,
+		"sso_server_url":        c.cfg.SSOServerURL,
+		"sso_bypass_configured": bypassConfigured,
+		"sso_bypassed":          bypassed,
+		"user_sync_enabled":     userSyncEnabled,
+		"user_sync_last":        last,
 	}))
 }
 
