@@ -228,7 +228,7 @@ func (b *BackupConfig) BeforeUpdate(tx *gorm.DB) error {
 // BackupRecord 备份记录模型
 type BackupRecord struct {
 	ID             string        `gorm:"type:uuid;primary_key" json:"id"`
-	BackupConfigID string        `gorm:"not null" json:"backup_config_id"`
+	BackupConfigID string        `gorm:"type:uuid;not null" json:"backup_config_id"`
 	BackupConfig   *BackupConfig `gorm:"-" json:"backup_config,omitempty"`
 	StartTime      time.Time     `gorm:"not null" json:"start_time"`
 	EndTime        *time.Time    `json:"end_time"`

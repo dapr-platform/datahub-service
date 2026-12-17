@@ -76,6 +76,9 @@ func AutoMigrate(db *gorm.DB) error {
 
 	// 数据治理相关表
 	slog.Info("正在迁移数据治理相关表...")
+	if db.Migrator().HasTable(&models.BackupRecord{}) {
+		_ = db.Exec("ALTER TABLE public.backup_records DROP CONSTRAINT IF EXISTS fk_backup_records_backup_config").Error
+	}
 	err = db.AutoMigrate(
 		&models.QualityRuleTemplate{},
 		&models.Metadata{},
