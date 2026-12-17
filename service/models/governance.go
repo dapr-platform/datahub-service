@@ -229,14 +229,18 @@ func (b *BackupConfig) BeforeUpdate(tx *gorm.DB) error {
 type BackupRecord struct {
 	ID             string        `gorm:"type:uuid;primary_key" json:"id"`
 	BackupConfigID string        `gorm:"not null" json:"backup_config_id"`
-	BackupConfig   *BackupConfig `gorm:"foreignKey:BackupConfigID" json:"backup_config,omitempty"`
+	BackupConfig   *BackupConfig `gorm:"-" json:"backup_config,omitempty"`
 	StartTime      time.Time     `gorm:"not null" json:"start_time"`
 	EndTime        *time.Time    `json:"end_time"`
 	BackupSize     *int64        `json:"backup_size"`
-	Status         string        `gorm:"not null" json:"status"` // in_progress/success/failure
+	Status         string        `gorm:"not null" json:"status"` // pending/running/success/failed
 	FilePath       *string       `json:"file_path"`
 	ErrorMessage   *string       `json:"error_message"`
 	CreatedBy      string        `gorm:"not null;default:'system';size:100" json:"created_by"`
+	BackupType     *string       `gorm:"column:backup_type;type:varchar(20)" json:"backup_type"`
+	TriggerType    *string       `gorm:"column:trigger_type;type:varchar(20);default:'auto'" json:"trigger_type"`
+	TriggeredBy    *string       `gorm:"column:triggered_by;type:varchar(64)" json:"triggered_by"`
+	DurationMs     *int64        `gorm:"column:duration_ms" json:"duration_ms"`
 }
 
 // BeforeCreate 创建前钩子

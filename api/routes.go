@@ -270,7 +270,7 @@ func InitRoute(r *chi.Mux) {
 
 	// 数据质量管理（统一入口）
 	r.Route("/data-quality", func(r chi.Router) {
-		dataQualityController := controllers.NewDataQualityController(governance.NewGovernanceService(service.DB))
+		dataQualityController := controllers.NewDataQualityController(service.GlobalGovernanceService)
 
 		// 质量规则管理
 		r.Route("/rules", func(r chi.Router) {
@@ -318,7 +318,7 @@ func InitRoute(r *chi.Mux) {
 		// 数据血缘管理
 		r.Route("/data-lineage", func(r chi.Router) {
 			r.Post("/", dataQualityController.CreateDataLineage)
-			r.Get("/", dataQualityController.GetDataLineage)
+			r.Get("/{object_id}", dataQualityController.GetDataLineage)
 		})
 
 		// 质量检查
@@ -332,6 +332,9 @@ func InitRoute(r *chi.Mux) {
 
 		// 元数据管理
 		r.Route("/metadata", func(r chi.Router) {
+			r.Post("/collect", dataQualityController.CollectMetadata)
+			r.Get("/stats", dataQualityController.GetMetadataStats)
+			r.Get("/collect-logs", dataQualityController.GetMetadataCollectLogs)
 			r.Post("/", dataQualityController.CreateMetadata)
 			r.Get("/", dataQualityController.GetMetadataList)
 			r.Get("/{id}", dataQualityController.GetMetadataByID)
@@ -547,6 +550,19 @@ func InitRoute(r *chi.Mux) {
 		r.Get("/data-quality-stats", dashboardController.GetDataQualityStats)
 		r.Get("/data-sharing-stats", dashboardController.GetDataSharingStats)
 		r.Get("/system-activity-stats", dashboardController.GetSystemActivityStats)
+	})
+
+	// 备份管理（需要认证）
+	r.Route("/backup", func(r chi.Router) {
+		backupController := controllers.NewBackupController(service.GlobalBackupService)
+		r.Get("/configs", backupController.ListBackupConfigs)
+		r.Post("/configs", backupController.CreateBackupConfig)
+		r.Put("/configs/{id}", backupController.UpdateBackupConfig)
+		r.Delete("/configs/{id}", backupController.DeleteBackupConfig)
+		r.Get("/records", backupController.ListBackupRecords)
+		r.Get("/records/{id}", backupController.GetBackupRecord)
+		r.Post("/records/trigger", backupController.TriggerBackup)
+		r.Get("/overview", backupController.GetBackupOverview)
 	})
 
 	// 系统配置管理（需要认证）

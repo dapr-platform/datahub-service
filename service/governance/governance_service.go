@@ -158,14 +158,27 @@ func (s *GovernanceService) CreateMetadata(metadata *models.Metadata) error {
 }
 
 // GetMetadataList 获取元数据列表
-func (s *GovernanceService) GetMetadataList(page, pageSize int, metadataType, name string) ([]models.Metadata, int64, error) {
+func (s *GovernanceService) GetMetadataList(page, pageSize int, metadataType, objectType, name string) ([]models.Metadata, int64, error) {
 	var metadataList []models.Metadata
 	var total int64
+
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 10
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
 
 	query := s.db.Model(&models.Metadata{})
 
 	if metadataType != "" {
 		query = query.Where("type = ?", metadataType)
+	}
+	if objectType != "" {
+		query = query.Where("related_object_type = ?", objectType)
 	}
 	if name != "" {
 		query = query.Where("name ILIKE ?", "%"+name+"%")
@@ -176,7 +189,7 @@ func (s *GovernanceService) GetMetadataList(page, pageSize int, metadataType, na
 	}
 
 	offset := (page - 1) * pageSize
-	if err := query.Offset(offset).Limit(pageSize).Order("created_at DESC").Find(&metadataList).Error; err != nil {
+	if err := query.Offset(offset).Limit(pageSize).Order("updated_at DESC").Find(&metadataList).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -192,9 +205,98 @@ func (s *GovernanceService) GetMetadataByID(id string) (*models.Metadata, error)
 	return &metadata, nil
 }
 
-// UpdateMetadata 更新元数据
+// UpdateMetadata 更新元数据（兼容旧调用）
 func (s *GovernanceService) UpdateMetadata(id string, updates map[string]interface{}) error {
 	return s.db.Model(&models.Metadata{}).Where("id = ?", id).Updates(updates).Error
+}
+
+// UpdateMetadataWithCustom 更新元数据并浅合并 content.custom，不覆盖技术字段
+func (s *GovernanceService) UpdateMetadataWithCustom(id string, req *UpdateMetadataRequest, operator string) (*models.Metadata, error) {
+	var metadata models.Metadata
+	if err := s.db.First(&metadata, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+
+	if req.Type != "" {
+		if req.Type != "technical" && req.Type != "business" && req.Type != "management" {
+			return nil, errors.New("无效的元数据类型，必须是 technical / business / management")
+		}
+		metadata.Type = req.Type
+	}
+	if strings.TrimSpace(req.Name) != "" {
+		metadata.Name = strings.TrimSpace(req.Name)
+	}
+
+	if operator == "" {
+		operator = "system"
+	}
+	now := time.Now()
+
+	contentMap := make(map[string]interface{}, len(metadata.Content)+1)
+	for k, v := range metadata.Content {
+		contentMap[k] = v
+	}
+
+	customMap := make(map[string]interface{})
+	if rawCustom, ok := contentMap["custom"]; ok {
+		if existingCustom, ok := rawCustom.(map[string]interface{}); ok {
+			for k, v := range existingCustom {
+				customMap[k] = v
+			}
+		}
+	}
+
+	hasCustomChange := false
+	// 1. 若传入 req.Custom，浅合并进 content.custom
+	if req.Custom != nil {
+		for k, v := range req.Custom {
+			customMap[k] = v
+		}
+		hasCustomChange = true
+	}
+
+	// 2. 向后兼容：若传入 req.Content
+	if req.Content != nil {
+		if nestedCustom, ok := req.Content["custom"].(map[string]interface{}); ok {
+			for k, v := range nestedCustom {
+				customMap[k] = v
+			}
+			hasCustomChange = true
+		}
+		// 若为手工创建的非关联对象元数据，允许直接更新除 custom 外的自定义内容；
+		// 对于关联对象元数据，也把其他顶层非技术描述字段忽略（不覆盖 schema/table/columns 等技术字段）
+		isManual := metadata.RelatedObjectType == nil || *metadata.RelatedObjectType == ""
+		if isManual {
+			for k, v := range req.Content {
+				if k != "custom" {
+					contentMap[k] = v
+				}
+			}
+		}
+	}
+
+	// 3. 向后兼容：若传入 req.Description
+	if req.Description != "" {
+		if _, exists := customMap["description"]; !exists || (req.Custom == nil) {
+			customMap["description"] = req.Description
+			hasCustomChange = true
+		}
+	}
+
+	if hasCustomChange {
+		customMap["updated_at"] = now.Format(time.RFC3339)
+		customMap["updated_by"] = operator
+		contentMap["custom"] = customMap
+	}
+
+	metadata.Content = models.JSONB(contentMap)
+	metadata.UpdatedAt = now
+	metadata.UpdatedBy = operator
+
+	if err := s.db.Save(&metadata).Error; err != nil {
+		return nil, err
+	}
+	return &metadata, nil
 }
 
 // DeleteMetadata 删除元数据
@@ -372,7 +474,7 @@ func (s *GovernanceService) GetBackupRecords(page, pageSize int, configID, statu
 	var records []models.BackupRecord
 	var total int64
 
-	query := s.db.Model(&models.BackupRecord{}).Preload("BackupConfig")
+	query := s.db.Model(&models.BackupRecord{})
 
 	if configID != "" {
 		query = query.Where("backup_config_id = ?", configID)
@@ -553,7 +655,7 @@ func (s *GovernanceService) CreateDataLineage(req *CreateDataLineageRequest) (*D
 		Description:      req.Description,
 	}
 
-	if err := s.db.Create(lineage).Error; err != nil {
+	if err := s.db.Omit("DeletedAt").Create(lineage).Error; err != nil {
 		return nil, err
 	}
 
@@ -578,121 +680,232 @@ func (s *GovernanceService) CreateDataLineage(req *CreateDataLineageRequest) (*D
 	return response, nil
 }
 
-// GetDataLineage 获取数据血缘图
+// GetDataLineage 获取数据血缘图（BFS 分层遍历 + 批量名称解析）
 func (s *GovernanceService) GetDataLineage(objectID, objectType, direction string, depth int) (*DataLineageGraphResponse, error) {
-	nodes := make(map[string]DataLineageNode)
-	edges := make([]DataLineageEdge, 0)
+	if objectID == "" {
+		return nil, errors.New("object_id 不能为空")
+	}
+	if direction == "" {
+		direction = "both"
+	}
+	if depth <= 0 {
+		depth = 3
+	}
+	if depth > 5 {
+		depth = 5
+	}
 
-	// 添加根节点
-	nodes[objectID] = DataLineageNode{
+	type nodeKey struct {
+		id         string
+		objectType string
+	}
+
+	// 如果未传 object_type，尝试从 data_lineages 或 metadata 推断
+	if objectType == "" {
+		var meta models.Metadata
+		if err := s.db.Select("related_object_type").Where("related_object_id = ? AND related_object_type IS NOT NULL AND related_object_type <> ''", objectID).First(&meta).Error; err == nil && meta.RelatedObjectType != nil {
+			objectType = *meta.RelatedObjectType
+		} else {
+			var sample models.DataLineage
+			if err := s.db.Where("is_active = ? AND (deleted_at IS NULL OR deleted_at < '1970-01-02') AND (source_object_id = ? OR target_object_id = ?)", true, objectID, objectID).First(&sample).Error; err == nil {
+				if sample.SourceObjectID == objectID {
+					objectType = sample.SourceObjectType
+				} else {
+					objectType = sample.TargetObjectType
+				}
+			}
+		}
+	}
+
+	makeKey := func(objType, objID string) string {
+		return objType + ":" + objID
+	}
+
+	nodes := make(map[string]DataLineageNode)
+	edgeMap := make(map[string]DataLineageEdge)
+
+	rootKey := makeKey(objectType, objectID)
+	nodes[rootKey] = DataLineageNode{
 		ID:         objectID,
 		ObjectType: objectType,
-		Name:       fmt.Sprintf("%s_%s", objectType, objectID),
 		Level:      0,
 	}
 
-	// 递归构建血缘图
-	if err := s.buildLineageGraph(objectID, objectType, direction, depth, 0, nodes, &edges); err != nil {
-		return nil, err
+	queue := []nodeKey{{id: objectID, objectType: objectType}}
+	levels := map[string]int{rootKey: 0}
+
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+
+		currKey := makeKey(curr.objectType, curr.id)
+		currLevel := levels[currKey]
+		if currLevel >= depth {
+			continue
+		}
+
+		var lineages []models.DataLineage
+		query := s.db.Model(&models.DataLineage{}).
+			Where("is_active = ? AND (deleted_at IS NULL OR deleted_at < '1970-01-02')", true)
+
+		switch direction {
+		case "upstream":
+			if curr.objectType != "" {
+				query = query.Where("target_object_id = ? AND target_object_type = ?", curr.id, curr.objectType)
+			} else {
+				query = query.Where("target_object_id = ?", curr.id)
+			}
+		case "downstream":
+			if curr.objectType != "" {
+				query = query.Where("source_object_id = ? AND source_object_type = ?", curr.id, curr.objectType)
+			} else {
+				query = query.Where("source_object_id = ?", curr.id)
+			}
+		default: // both
+			if curr.objectType != "" {
+				query = query.Where("(source_object_id = ? AND source_object_type = ?) OR (target_object_id = ? AND target_object_type = ?)",
+					curr.id, curr.objectType, curr.id, curr.objectType)
+			} else {
+				query = query.Where("source_object_id = ? OR target_object_id = ?", curr.id, curr.id)
+			}
+		}
+
+		if err := query.Find(&lineages).Error; err != nil {
+			return nil, err
+		}
+
+		for _, lineage := range lineages {
+			var nextID, nextType string
+			if lineage.SourceObjectID == curr.id && (curr.objectType == "" || lineage.SourceObjectType == curr.objectType) {
+				nextID = lineage.TargetObjectID
+				nextType = lineage.TargetObjectType
+			} else {
+				nextID = lineage.SourceObjectID
+				nextType = lineage.SourceObjectType
+			}
+
+			edgeMap[lineage.ID] = DataLineageEdge{
+				ID:           lineage.ID,
+				SourceID:     lineage.SourceObjectID,
+				TargetID:     lineage.TargetObjectID,
+				RelationType: lineage.RelationType,
+				Confidence:   lineage.Confidence,
+			}
+
+			nextKey := makeKey(nextType, nextID)
+			if _, exists := nodes[nextKey]; !exists {
+				nextLevel := currLevel + 1
+				levels[nextKey] = nextLevel
+				nodes[nextKey] = DataLineageNode{
+					ID:         nextID,
+					ObjectType: nextType,
+					Level:      nextLevel,
+				}
+				queue = append(queue, nodeKey{id: nextID, objectType: nextType})
+			}
+		}
 	}
 
-	// 转换为切片
+	// 批量解析节点显示名称
+	s.resolveLineageNodeNames(nodes)
+
 	nodeSlice := make([]DataLineageNode, 0, len(nodes))
 	for _, node := range nodes {
 		nodeSlice = append(nodeSlice, node)
+	}
+	edges := make([]DataLineageEdge, 0, len(edgeMap))
+	for _, edge := range edgeMap {
+		edges = append(edges, edge)
 	}
 
 	response := &DataLineageGraphResponse{
 		Nodes: nodeSlice,
 		Edges: edges,
-		Stats: DataLineageStats{
-			TotalNodes: len(nodeSlice),
-			TotalEdges: len(edges),
-			MaxDepth:   depth,
-		},
 	}
+	response.Stats.TotalNodes = len(nodeSlice)
+	response.Stats.TotalEdges = len(edges)
+	response.Stats.MaxDepth = depth
 
 	return response, nil
 }
 
-// buildLineageGraph 递归构建血缘图
-func (s *GovernanceService) buildLineageGraph(objectID, objectType, direction string, maxDepth, currentDepth int, nodes map[string]DataLineageNode, edges *[]DataLineageEdge) error {
-	if currentDepth >= maxDepth {
-		return nil
+func (s *GovernanceService) resolveLineageNodeNames(nodes map[string]DataLineageNode) {
+	idsByType := make(map[string][]string)
+	for _, n := range nodes {
+		idsByType[n.ObjectType] = append(idsByType[n.ObjectType], n.ID)
 	}
 
-	var lineages []models.DataLineage
+	nameMap := make(map[string]string)
 
-	// 根据方向查询血缘关系
-	query := s.db.Model(&models.DataLineage{}).Where("is_active = ?", true)
-
-	switch direction {
-	case "upstream":
-		query = query.Where("target_object_id = ? AND target_object_type = ?", objectID, objectType)
-	case "downstream":
-		query = query.Where("source_object_id = ? AND source_object_type = ?", objectID, objectType)
-	case "both":
-		query = query.Where("(source_object_id = ? AND source_object_type = ?) OR (target_object_id = ? AND target_object_type = ?)",
-			objectID, objectType, objectID, objectType)
-	}
-
-	if err := query.Find(&lineages).Error; err != nil {
-		return err
-	}
-
-	for _, lineage := range lineages {
-		var relatedObjectID, relatedObjectType string
-		var isUpstream bool
-
-		if lineage.SourceObjectID == objectID {
-			// 下游关系
-			relatedObjectID = lineage.TargetObjectID
-			relatedObjectType = lineage.TargetObjectType
-			isUpstream = false
-		} else {
-			// 上游关系
-			relatedObjectID = lineage.SourceObjectID
-			relatedObjectType = lineage.SourceObjectType
-			isUpstream = true
+	if ids := idsByType["interface"]; len(ids) > 0 {
+		var rows []struct {
+			ID     string
+			NameZh string
+			NameEn string
 		}
-
-		// 添加节点
-		if _, exists := nodes[relatedObjectID]; !exists {
-			nodes[relatedObjectID] = DataLineageNode{
-				ID:         relatedObjectID,
-				ObjectType: relatedObjectType,
-				Name:       fmt.Sprintf("%s_%s", relatedObjectType, relatedObjectID),
-				Level:      currentDepth + 1,
-			}
-
-			// 递归处理
-			if err := s.buildLineageGraph(relatedObjectID, relatedObjectType, direction, maxDepth, currentDepth+1, nodes, edges); err != nil {
-				return err
+		if err := s.db.Table("data_interfaces").Select("id, name_zh, name_en").Where("id IN ?", ids).Find(&rows).Error; err == nil {
+			for _, r := range rows {
+				nameMap["interface:"+r.ID] = firstNonEmpty(r.NameZh, r.NameEn, r.ID)
 			}
 		}
-
-		// 添加边
-		var sourceID, targetID string
-		if isUpstream {
-			sourceID = relatedObjectID
-			targetID = objectID
-		} else {
-			sourceID = objectID
-			targetID = relatedObjectID
-		}
-
-		edge := DataLineageEdge{
-			ID:           lineage.ID,
-			SourceID:     sourceID,
-			TargetID:     targetID,
-			RelationType: lineage.RelationType,
-			Confidence:   lineage.Confidence,
-		}
-
-		*edges = append(*edges, edge)
 	}
 
-	return nil
+	if ids := idsByType["thematic_interface"]; len(ids) > 0 {
+		var rows []struct {
+			ID     string
+			NameZh string
+			NameEn string
+		}
+		if err := s.db.Table("thematic_interfaces").Select("id, name_zh, name_en").Where("id IN ?", ids).Find(&rows).Error; err == nil {
+			for _, r := range rows {
+				nameMap["thematic_interface:"+r.ID] = firstNonEmpty(r.NameZh, r.NameEn, r.ID)
+			}
+		}
+	}
+
+	if ids := idsByType["api_interface"]; len(ids) > 0 {
+		var rows []struct {
+			ID      string
+			Path    string
+			AppPath string
+		}
+		if err := s.db.Table("api_interfaces ai").
+			Select("ai.id, ai.path, COALESCE(aa.path, '') AS app_path").
+			Joins("LEFT JOIN api_applications aa ON ai.api_application_id = aa.id").
+			Where("ai.id IN ?", ids).
+			Find(&rows).Error; err == nil {
+			for _, r := range rows {
+				if r.AppPath != "" {
+					nameMap["api_interface:"+r.ID] = r.AppPath + "/" + r.Path
+				} else {
+					nameMap["api_interface:"+r.ID] = r.Path
+				}
+			}
+		}
+	}
+
+	if ids := idsByType["data_source"]; len(ids) > 0 {
+		var rows []struct {
+			ID   string
+			Name string
+		}
+		if err := s.db.Table("data_sources").Select("id, name").Where("id IN ?", ids).Find(&rows).Error; err == nil {
+			for _, r := range rows {
+				nameMap["data_source:"+r.ID] = firstNonEmpty(r.Name, r.ID)
+			}
+		}
+	}
+
+	for key, node := range nodes {
+		if resolved, ok := nameMap[key]; ok && resolved != "" {
+			node.Name = resolved
+		} else if node.ObjectType != "" {
+			node.Name = node.ObjectType + ":" + node.ID
+		} else {
+			node.Name = node.ID
+		}
+		nodes[key] = node
+	}
 }
 
 // === 规则测试方法 ===

@@ -407,6 +407,21 @@ var DataGovernanceObjectTypes = []DataGovernanceObjectType{
 		Name:        "数据表",
 		Description: "数据库表",
 	},
+	{
+		Code:        "api_interface",
+		Name:        "API接口",
+		Description: "数据共享服务 API 接口",
+	},
+	{
+		Code:        "data_source",
+		Name:        "数据源",
+		Description: "基础库数据源",
+	},
+	{
+		Code:        "api_application",
+		Name:        "API应用",
+		Description: "数据共享服务 API 应用",
+	},
 }
 
 // RuleTemplateCategory 规则模板分类定义

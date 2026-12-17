@@ -166,8 +166,47 @@ type CreateMetadataRequest struct {
 // UpdateMetadataRequest 更新元数据请求
 type UpdateMetadataRequest struct {
 	Name        string                 `json:"name,omitempty" example:"更新后的元数据"`
+	Type        string                 `json:"type,omitempty" example:"technical"`
+	Custom      map[string]interface{} `json:"custom,omitempty" swaggertype:"object"`
 	Content     map[string]interface{} `json:"content,omitempty" swaggertype:"object"`
 	Description string                 `json:"description,omitempty" example:"更新后的描述"`
+}
+
+// CollectMetadataRequest 自动采集元数据请求
+type CollectMetadataRequest struct {
+	ObjectTypes []string `json:"object_types,omitempty"`
+}
+
+// CollectMetadataResponse 自动采集元数据响应
+type CollectMetadataResponse struct {
+	LogID          string     `json:"log_id"`
+	TriggerType    string     `json:"trigger_type"`
+	Status         string     `json:"status"`
+	Total          int        `json:"total"`
+	CreatedCount   int        `json:"created_count"`
+	UpdatedCount   int        `json:"updated_count"`
+	FailedCount    int        `json:"failed_count"`
+	LineageCreated int        `json:"lineage_created"`
+	LineageDeleted int        `json:"lineage_deleted"`
+	ErrorMessage   *string    `json:"error_message,omitempty"`
+	StartedAt      time.Time  `json:"started_at"`
+	FinishedAt     *time.Time `json:"finished_at,omitempty"`
+}
+
+// MetadataStatsResponse 元数据统计响应
+type MetadataStatsResponse struct {
+	Total        int64            `json:"total"`
+	ByType       map[string]int64 `json:"by_type"`
+	ByObjectType map[string]int64 `json:"by_object_type"`
+	LastCollect  interface{}      `json:"last_collect"`
+}
+
+// MetadataCollectLogListResponse 元数据采集日志列表响应
+type MetadataCollectLogListResponse struct {
+	List  interface{} `json:"list"`
+	Total int64       `json:"total"`
+	Page  int         `json:"page"`
+	Size  int         `json:"size"`
 }
 
 // MetadataResponse 元数据响应

@@ -79,11 +79,13 @@ func AutoMigrate(db *gorm.DB) error {
 	err = db.AutoMigrate(
 		&models.QualityRuleTemplate{},
 		&models.Metadata{},
+		&models.MetadataCollectLog{},
 		&models.DataMaskingTemplate{},
 		&models.DataCleansingTemplate{},
 		&models.SystemLog{},
 		&models.BackupConfig{},
 		&models.BackupRecord{},
+		&models.BackupRunnerHeartbeat{},
 		&models.DataQualityReport{},
 		&models.SystemConfig{},
 		&models.QualityTask{},
@@ -270,7 +272,34 @@ func CreateSyncIndexes(db *gorm.DB) error {
 		return err
 	}
 
+	// 元数据、血缘与备份相关索引及约束调整
+	if err := createMetadataAndBackupIndexes(db); err != nil {
+		return err
+	}
+
 	slog.Info("数据同步相关索引创建完成")
+	return nil
+}
+
+// createMetadataAndBackupIndexes 创建元数据、血缘和备份相关索引
+func createMetadataAndBackupIndexes(db *gorm.DB) error {
+	queries := []string{
+		"ALTER TABLE public.backup_records DROP CONSTRAINT IF EXISTS fk_backup_records_backup_config",
+		"CREATE INDEX IF NOT EXISTS idx_backup_records_cfg_start ON public.backup_records (backup_config_id, start_time DESC)",
+		"CREATE INDEX IF NOT EXISTS idx_backup_records_status ON public.backup_records (status)",
+		"CREATE UNIQUE INDEX IF NOT EXISTS uk_metadata_object ON public.metadata (related_object_type, related_object_id) WHERE related_object_type IS NOT NULL AND related_object_type <> ''",
+		"CREATE INDEX IF NOT EXISTS idx_metadata_collect_logs_started ON public.metadata_collect_logs (started_at DESC)",
+		"CREATE INDEX IF NOT EXISTS idx_data_lineages_source ON public.data_lineages (source_object_id, source_object_type) WHERE deleted_at IS NULL",
+		"CREATE INDEX IF NOT EXISTS idx_data_lineages_target ON public.data_lineages (target_object_id, target_object_type) WHERE deleted_at IS NULL",
+	}
+
+	for _, query := range queries {
+		if err := db.Exec(query).Error; err != nil {
+			slog.Error("创建元数据/备份索引失败", "query", query, "error", err)
+			return err
+		}
+	}
+
 	return nil
 }
 

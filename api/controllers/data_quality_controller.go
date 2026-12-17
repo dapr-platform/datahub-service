@@ -12,15 +12,26 @@
 package controllers
 
 import (
+	"datahub-service/api/middleware"
 	"datahub-service/service/governance"
 	"datahub-service/service/models"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
+	"gorm.io/gorm"
 )
+
+func getOperatorFromRequest(r *http.Request) string {
+	if userInfo, ok := middleware.GetUserInfoFromContext(r.Context()); ok && userInfo != nil && userInfo.Username != "" {
+		return userInfo.Username
+	}
+	return "system"
+}
 
 // DataQualityController 数据质量统一控制器
 type DataQualityController struct {
@@ -661,12 +672,30 @@ func (c *DataQualityController) CreateMetadata(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	operator := getOperatorFromRequest(r)
+	content := models.JSONB(req.Content)
+	if content == nil {
+		content = models.JSONB{}
+	}
+
+	var relID, relType *string
+	if req.RelatedObjectID != "" {
+		v := req.RelatedObjectID
+		relID = &v
+	}
+	if req.RelatedObjectType != "" {
+		v := req.RelatedObjectType
+		relType = &v
+	}
+
 	metadata := &models.Metadata{
 		Type:              req.Type,
 		Name:              req.Name,
-		Content:           req.Content,
-		RelatedObjectID:   &req.RelatedObjectID,
-		RelatedObjectType: &req.RelatedObjectType,
+		Content:           content,
+		RelatedObjectID:   relID,
+		RelatedObjectType: relType,
+		CreatedBy:         operator,
+		UpdatedBy:         operator,
 	}
 
 	if err := c.governanceService.CreateMetadata(metadata); err != nil {
@@ -674,13 +703,21 @@ func (c *DataQualityController) CreateMetadata(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	var respRelID, respRelType string
+	if metadata.RelatedObjectID != nil {
+		respRelID = *metadata.RelatedObjectID
+	}
+	if metadata.RelatedObjectType != nil {
+		respRelType = *metadata.RelatedObjectType
+	}
+
 	response := &governance.MetadataResponse{
 		ID:                metadata.ID,
 		Type:              metadata.Type,
 		Name:              metadata.Name,
 		Content:           metadata.Content,
-		RelatedObjectID:   *metadata.RelatedObjectID,
-		RelatedObjectType: *metadata.RelatedObjectType,
+		RelatedObjectID:   respRelID,
+		RelatedObjectType: respRelType,
 		CreatedAt:         metadata.CreatedAt,
 		CreatedBy:         metadata.CreatedBy,
 		UpdatedAt:         metadata.UpdatedAt,
@@ -699,6 +736,7 @@ func (c *DataQualityController) CreateMetadata(w http.ResponseWriter, r *http.Re
 // @Param page query int false "页码" default(1)
 // @Param size query int false "每页数量" default(10)
 // @Param type query string false "元数据类型" Enums(technical,business,management)
+// @Param object_type query string false "关联对象类型"
 // @Param name query string false "元数据名称"
 // @Success 200 {object} APIResponse{data=governance.MetadataListResponse} "获取成功"
 // @Failure 500 {object} APIResponse "服务器内部错误"
@@ -712,17 +750,21 @@ func (c *DataQualityController) GetMetadataList(w http.ResponseWriter, r *http.R
 	if size <= 0 {
 		size = 10
 	}
+	if size > 100 {
+		size = 100
+	}
 
 	metadataType := r.URL.Query().Get("type")
+	objectType := r.URL.Query().Get("object_type")
 	name := r.URL.Query().Get("name")
 
-	metadataList, total, err := c.governanceService.GetMetadataList(page, size, metadataType, name)
+	metadataList, total, err := c.governanceService.GetMetadataList(page, size, metadataType, objectType, name)
 	if err != nil {
 		render.JSON(w, r, InternalErrorResponse("获取元数据列表失败", err))
 		return
 	}
 
-	var metadataResponses []governance.MetadataResponse
+	metadataResponses := make([]governance.MetadataResponse, 0, len(metadataList))
 	for _, metadata := range metadataList {
 		var relatedObjectID, relatedObjectType string
 		if metadata.RelatedObjectID != nil {
@@ -772,7 +814,11 @@ func (c *DataQualityController) GetMetadataByID(w http.ResponseWriter, r *http.R
 
 	metadata, err := c.governanceService.GetMetadataByID(id)
 	if err != nil {
-		render.JSON(w, r, InternalErrorResponse("元数据不存在", err))
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			render.JSON(w, r, NotFoundResponse("元数据不存在", err))
+			return
+		}
+		render.JSON(w, r, InternalErrorResponse("获取元数据失败", err))
 		return
 	}
 
@@ -802,13 +848,13 @@ func (c *DataQualityController) GetMetadataByID(w http.ResponseWriter, r *http.R
 
 // UpdateMetadata 更新元数据
 // @Summary 更新元数据
-// @Description 更新元数据信息
+// @Description 更新元数据信息（支持合并 custom 自定义信息）
 // @Tags 数据质量
 // @Accept json
 // @Produce json
 // @Param id path string true "元数据ID"
 // @Param updates body governance.UpdateMetadataRequest true "更新信息"
-// @Success 200 {object} APIResponse "更新成功"
+// @Success 200 {object} APIResponse{data=governance.MetadataResponse} "更新成功"
 // @Failure 400 {object} APIResponse "请求参数错误"
 // @Failure 404 {object} APIResponse "元数据不存在"
 // @Failure 500 {object} APIResponse "服务器内部错误"
@@ -822,23 +868,121 @@ func (c *DataQualityController) UpdateMetadata(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	updates := make(map[string]interface{})
-	if req.Name != "" {
-		updates["name"] = req.Name
-	}
-	if req.Content != nil {
-		updates["content"] = req.Content
-	}
-	if req.Description != "" {
-		updates["description"] = req.Description
-	}
-
-	if err := c.governanceService.UpdateMetadata(id, updates); err != nil {
-		render.JSON(w, r, InternalErrorResponse("更新元数据失败", err))
+	operator := getOperatorFromRequest(r)
+	updated, err := c.governanceService.UpdateMetadataWithCustom(id, &req, operator)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			render.JSON(w, r, NotFoundResponse("元数据不存在", err))
+			return
+		}
+		render.JSON(w, r, BadRequestResponse("更新元数据失败", err))
 		return
 	}
 
-	render.JSON(w, r, SuccessResponse("更新元数据成功", nil))
+	var relatedObjectID, relatedObjectType string
+	if updated.RelatedObjectID != nil {
+		relatedObjectID = *updated.RelatedObjectID
+	}
+	if updated.RelatedObjectType != nil {
+		relatedObjectType = *updated.RelatedObjectType
+	}
+
+	resp := &governance.MetadataResponse{
+		ID:                updated.ID,
+		Type:              updated.Type,
+		Name:              updated.Name,
+		Content:           updated.Content,
+		RelatedObjectID:   relatedObjectID,
+		RelatedObjectType: relatedObjectType,
+		CreatedAt:         updated.CreatedAt,
+		CreatedBy:         updated.CreatedBy,
+		UpdatedAt:         updated.UpdatedAt,
+		UpdatedBy:         updated.UpdatedBy,
+	}
+
+	render.JSON(w, r, SuccessResponse("更新成功", resp))
+}
+
+// CollectMetadata 触发自动元数据采集
+// @Summary 自动采集元数据并重建血缘
+// @Tags 数据质量
+// @Accept json
+// @Produce json
+// @Success 200 {object} APIResponse{data=governance.CollectMetadataResponse} "采集完成"
+// @Router /data-quality/metadata/collect [post]
+func (c *DataQualityController) CollectMetadata(w http.ResponseWriter, r *http.Request) {
+	var req governance.CollectMetadataRequest
+	if r.Body != nil {
+		if err := render.DecodeJSON(r.Body, &req); err != nil && !errors.Is(err, io.EOF) {
+			render.JSON(w, r, BadRequestResponse("请求参数格式错误", err))
+			return
+		}
+	}
+
+	operator := getOperatorFromRequest(r)
+	res, err := c.governanceService.CollectMetadata(r.Context(), req.ObjectTypes, operator, "manual")
+	if err != nil {
+		if errors.Is(err, governance.ErrMetadataCollectRunning) {
+			render.JSON(w, r, ConflictResponse(err.Error(), nil))
+			return
+		}
+		render.JSON(w, r, InternalErrorResponse("元数据采集失败", err))
+		return
+	}
+
+	render.JSON(w, r, SuccessResponse("元数据采集完成", res))
+}
+
+// GetMetadataStats 获取元数据统计信息
+// @Summary 获取元数据统计信息
+// @Tags 数据质量
+// @Produce json
+// @Success 200 {object} APIResponse{data=governance.MetadataStatsResponse} "获取成功"
+// @Router /data-quality/metadata/stats [get]
+func (c *DataQualityController) GetMetadataStats(w http.ResponseWriter, r *http.Request) {
+	stats, err := c.governanceService.GetMetadataStats()
+	if err != nil {
+		render.JSON(w, r, InternalErrorResponse("获取元数据统计失败", err))
+		return
+	}
+
+	render.JSON(w, r, SuccessResponse("获取成功", stats))
+}
+
+// GetMetadataCollectLogs 分页获取元数据采集日志
+// @Summary 获取元数据采集日志
+// @Tags 数据质量
+// @Produce json
+// @Param page query int false "页码" default(1)
+// @Param size query int false "每页数量" default(10)
+// @Success 200 {object} APIResponse{data=governance.MetadataCollectLogListResponse} "获取成功"
+// @Router /data-quality/metadata/collect-logs [get]
+func (c *DataQualityController) GetMetadataCollectLogs(w http.ResponseWriter, r *http.Request) {
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	if page <= 0 {
+		page = 1
+	}
+	size, _ := strconv.Atoi(r.URL.Query().Get("size"))
+	if size <= 0 {
+		size = 10
+	}
+	if size > 100 {
+		size = 100
+	}
+
+	logs, total, err := c.governanceService.GetMetadataCollectLogs(page, size)
+	if err != nil {
+		render.JSON(w, r, InternalErrorResponse("获取采集日志失败", err))
+		return
+	}
+
+	resp := governance.MetadataCollectLogListResponse{
+		List:  logs,
+		Total: total,
+		Page:  page,
+		Size:  size,
+	}
+	render.JSON(w, r, SuccessResponse("获取成功", resp))
 }
 
 // DeleteMetadata 删除元数据
@@ -1382,6 +1526,13 @@ func (c *DataQualityController) CreateDataLineage(w http.ResponseWriter, r *http
 // @Router /data-quality/data-lineage/{object_id} [get]
 func (c *DataQualityController) GetDataLineage(w http.ResponseWriter, r *http.Request) {
 	objectID := chi.URLParam(r, "object_id")
+	if objectID == "" {
+		objectID = r.URL.Query().Get("object_id")
+	}
+	if objectID == "" {
+		render.JSON(w, r, BadRequestResponse("object_id 不能为空", nil))
+		return
+	}
 	objectType := r.URL.Query().Get("object_type")
 	direction := r.URL.Query().Get("direction")
 	if direction == "" {
@@ -1390,6 +1541,9 @@ func (c *DataQualityController) GetDataLineage(w http.ResponseWriter, r *http.Re
 	depth, _ := strconv.Atoi(r.URL.Query().Get("depth"))
 	if depth <= 0 {
 		depth = 3
+	}
+	if depth > 5 {
+		depth = 5
 	}
 
 	lineageGraph, err := c.governanceService.GetDataLineage(objectID, objectType, direction, depth)

@@ -13,6 +13,8 @@ package service
 
 import (
 	"context"
+	"datahub-service/service/authbridge"
+	"datahub-service/service/backup"
 	"datahub-service/service/basic_library"
 	"datahub-service/service/cleanup"
 	"datahub-service/service/config"
@@ -23,7 +25,6 @@ import (
 	"datahub-service/service/governance"
 	"datahub-service/service/sharing"
 	"datahub-service/service/thematic_library"
-	"datahub-service/service/authbridge"
 	"fmt"
 	"log"
 	"log/slog"
@@ -47,6 +48,7 @@ var (
 	GlobalDistributedLock        *distributed_lock.RedisLock // Redis分布式锁
 	GlobalConfigService          *config.ConfigService       // 配置服务
 	GlobalLogCleanupService      *cleanup.LogCleanupService  // 日志清理服务
+	GlobalBackupService          *backup.BackupService       // 备份管理服务
 )
 
 func init() {
@@ -133,6 +135,10 @@ func initServices() {
 	// 初始化主题同步服务
 	GlobalThematicSyncService = thematic_library.NewThematicSyncService(DB, GlobalGovernanceService)
 	GlobalSharingService = sharing.NewSharingService(DB)
+	GlobalBackupService = backup.NewBackupService(DB)
+	if err := GlobalBackupService.SeedDefaultConfigs(); err != nil {
+		slog.Warn("初始化默认备份策略失败", "error", err)
+	}
 
 	// 初始化全局实时处理器
 	initRealtimeProcessor()
@@ -195,6 +201,9 @@ func initServices() {
 
 	// 统一认证用户同步（USER_SYNC_ENABLED 控制）
 	authbridge.StartUserSyncScheduler()
+
+	// 启动元数据自动采集定时任务（每天 02:30）
+	GlobalGovernanceService.StartMetadataCollectScheduler()
 
 	slog.Info("服务初始化完成")
 }
