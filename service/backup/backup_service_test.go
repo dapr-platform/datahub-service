@@ -112,14 +112,26 @@ func TestBackupServiceCRUDAndTrigger(t *testing.T) {
 		t.Fatalf("expected ErrBackupConflict for second enabled incremental config, got %v", err)
 	}
 
-	// Create full config
+	// Create full config with is_enabled=false and verify false is persisted (not overridden by GORM default:true)
+	disabled := false
 	created, err := svc.CreateConfig(&BackupConfigRequest{
-		Name:     "测试全量策略",
-		Type:     "full",
-		Strategy: map[string]interface{}{"schedule": map[string]interface{}{"kind": "daily", "time": "03:00"}, "retention_days": 3},
+		Name:      "测试全量策略",
+		Type:      "full",
+		Strategy:  map[string]interface{}{"schedule": map[string]interface{}{"kind": "daily", "time": "03:00"}, "retention_days": 3},
+		IsEnabled: &disabled,
 	}, "admin")
 	if err != nil {
 		t.Fatalf("CreateConfig failed: %v", err)
+	}
+	if created.IsEnabled {
+		t.Fatalf("expected IsEnabled=false to be persisted, got true")
+	}
+	var fetched models.BackupConfig
+	if err := db.First(&fetched, "id = ?", created.ID).Error; err != nil {
+		t.Fatalf("fetch created config failed: %v", err)
+	}
+	if fetched.IsEnabled {
+		t.Fatalf("expected DB IsEnabled=false, got true")
 	}
 	if created.StorageLocation != "/data/db_backup/datahubdb/full" {
 		t.Fatalf("unexpected default storage location: %s", created.StorageLocation)

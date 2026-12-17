@@ -414,6 +414,12 @@ func (s *BackupService) CreateConfig(req *BackupConfigRequest, operator string) 
 	if err := s.db.Create(cfg).Error; err != nil {
 		return nil, err
 	}
+	if !isEnabled {
+		if err := s.db.Model(cfg).Update("is_enabled", false).Error; err != nil {
+			return nil, err
+		}
+		cfg.IsEnabled = false
+	}
 
 	return &BackupConfigItem{
 		ID:              cfg.ID,
