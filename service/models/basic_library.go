@@ -12,11 +12,155 @@
 package models
 
 import (
+	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
+
+// MaskedSecretPlaceholder 脱敏配置占位符
+const MaskedSecretPlaceholder = "******"
+
+var nonSecretConfigKeys = map[string]bool{
+	"api_key_header":    true,
+	"token_endpoint":    true,
+	"token_url":         true,
+	"token_type":        true,
+	"token_path":        true,
+	"token_field":       true,
+	"grant_type":        true,
+	"auth_type":         true,
+	"auth_header":       true,
+	"session_id_header": true,
+	"header_name":       true,
+	"username":          true,
+	"user":              true,
+	"user_field":        true,
+	"password_field":    true,
+}
+
+// IsSecretConfigKey 判断配置键是否属于敏感凭据字段
+func IsSecretConfigKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if lower == "" || nonSecretConfigKeys[lower] {
+		return false
+	}
+	secretTokens := []string{
+		"password",
+		"passwd",
+		"secret",
+		"token",
+		"api_key",
+		"apikey",
+		"access_key",
+		"private_key",
+		"passphrase",
+		"authorization",
+		"auth_value",
+		"credential",
+	}
+	for _, tok := range secretTokens {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneMapAndSanitize(src map[string]interface{}) map[string]interface{} {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]interface{}, len(src))
+	for k, v := range src {
+		switch typed := v.(type) {
+		case map[string]interface{}:
+			dst[k] = cloneMapAndSanitize(typed)
+		case JSONB:
+			dst[k] = cloneMapAndSanitize(map[string]interface{}(typed))
+		case string:
+			if IsSecretConfigKey(k) && typed != "" {
+				dst[k] = MaskedSecretPlaceholder
+			} else {
+				dst[k] = typed
+			}
+		default:
+			if IsSecretConfigKey(k) && v != nil {
+				dst[k] = MaskedSecretPlaceholder
+			} else {
+				dst[k] = v
+			}
+		}
+	}
+	return dst
+}
+
+// SanitizeConnectionConfig 深拷贝并脱敏连接配置中的敏感字段
+func SanitizeConnectionConfig(cfg JSONB) JSONB {
+	if cfg == nil {
+		return nil
+	}
+	return JSONB(cloneMapAndSanitize(map[string]interface{}(cfg)))
+}
+
+// RestoreMaskedSecrets 将更新请求中的掩码/空敏感字段恢复为已有配置中的真实值
+func RestoreMaskedSecrets(incoming, existing map[string]interface{}) map[string]interface{} {
+	if incoming == nil {
+		return nil
+	}
+	merged := make(map[string]interface{}, len(incoming))
+	for k, v := range incoming {
+		switch typed := v.(type) {
+		case map[string]interface{}:
+			var existingSub map[string]interface{}
+			if existing != nil {
+				if rawSub, ok := existing[k].(map[string]interface{}); ok {
+					existingSub = rawSub
+				} else if rawSubJSONB, ok := existing[k].(JSONB); ok {
+					existingSub = map[string]interface{}(rawSubJSONB)
+				}
+			}
+			merged[k] = RestoreMaskedSecrets(typed, existingSub)
+		case JSONB:
+			var existingSub map[string]interface{}
+			if existing != nil {
+				if rawSub, ok := existing[k].(map[string]interface{}); ok {
+					existingSub = rawSub
+				} else if rawSubJSONB, ok := existing[k].(JSONB); ok {
+					existingSub = map[string]interface{}(rawSubJSONB)
+				}
+			}
+			merged[k] = RestoreMaskedSecrets(map[string]interface{}(typed), existingSub)
+		default:
+			if IsSecretConfigKey(k) && existing != nil {
+				isUnchanged := v == nil
+				if s, ok := v.(string); ok {
+					trimmed := strings.TrimSpace(s)
+					if trimmed == "" || trimmed == MaskedSecretPlaceholder {
+						isUnchanged = true
+					}
+				}
+				if isUnchanged {
+					if oldVal, ok := existing[k]; ok {
+						merged[k] = oldVal
+						continue
+					}
+				}
+			}
+			merged[k] = v
+		}
+	}
+	if existing != nil {
+		for k, oldVal := range existing {
+			if _, exists := merged[k]; !exists && IsSecretConfigKey(k) {
+				merged[k] = oldVal
+			}
+		}
+	}
+	return merged
+}
 
 // BasicLibrary 数据基础库模型
 type BasicLibrary struct {
@@ -76,6 +220,22 @@ type DataSource struct {
 	UpdatedBy        string    `json:"updated_by" gorm:"not null;default:'system';size:100"`
 	// 关联关系
 	BasicLibrary BasicLibrary `json:"basic_library,omitempty" gorm:"foreignKey:LibraryID"`
+	// 非持久化运行状态信息（用于列表直接展示）
+	OnlineStatus  string     `json:"online_status,omitempty" gorm:"-"`
+	LastTestTime  *time.Time `json:"last_test_time,omitempty" gorm:"-"`
+	LastErrorTime *time.Time `json:"last_error_time,omitempty" gorm:"-"`
+	HealthScore   int        `json:"health_score" gorm:"-"`
+	ErrorMessage  string     `json:"error_message,omitempty" gorm:"-"`
+}
+
+// MarshalJSON 序列化数据源时自动脱敏 connection_config 中的敏感凭据
+func (ds DataSource) MarshalJSON() ([]byte, error) {
+	type Alias DataSource
+	sanitized := Alias(ds)
+	if ds.ConnectionConfig != nil {
+		sanitized.ConnectionConfig = SanitizeConnectionConfig(ds.ConnectionConfig)
+	}
+	return json.Marshal(sanitized)
 }
 
 // CleansingRule 数据清洗规则模型

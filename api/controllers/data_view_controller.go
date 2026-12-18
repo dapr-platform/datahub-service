@@ -60,7 +60,7 @@ type TableInfo struct {
 	Schema           string         `json:"schema"`
 	Comment          *string        `json:"comment"`
 	Size             string         `json:"size"`
-	LiveRowsEstimate int            `json:"live_rows_estimate"`
+	LiveRowsEstimate int64          `json:"live_rows_estimate"`
 	Columns          []ColumnInfo   `json:"columns,omitempty"`
 	PrimaryKeys      []PrimaryKey   `json:"primary_keys,omitempty"`
 	Relationships    []Relationship `json:"relationships,omitempty"`
@@ -163,16 +163,53 @@ func (c *DataViewController) GetLibraryTables(w http.ResponseWriter, r *http.Req
 		"count", len(tableNames),
 		"table_names", tableNames)
 
+	// 批量查询表大小和统计行数估计
+	type pgTableMeta struct {
+		RelName string
+		Size    string
+		EstRows int64
+	}
+	tableMetaMap := make(map[string]pgTableMeta, len(tableNames))
+	var pgMetas []pgTableMeta
+	if err := c.db.Raw(`
+		SELECT c.relname AS rel_name,
+		       COALESCE(pg_size_pretty(pg_total_relation_size(c.oid)), '') AS size,
+		       GREATEST(c.reltuples::bigint, 0) AS est_rows
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = ? AND c.relkind IN ('r', 'p', 'm')
+	`, libraryInfo.SchemaName).Scan(&pgMetas).Error; err == nil {
+		for _, m := range pgMetas {
+			tableMetaMap[m.RelName] = m
+		}
+	}
+
+	quotePGIdent := func(ident string) string {
+		return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+	}
+
 	// 转换数据格式
 	tableInfos := make([]TableInfo, 0, len(tableNames))
 	for i, tableName := range tableNames {
+		meta := tableMetaMap[tableName]
+		tableSize := meta.Size
+		if tableSize == "" {
+			tableSize = "-"
+		}
+		rowCount := meta.EstRows
+		var exactCount int64
+		countSQL := fmt.Sprintf("SELECT COUNT(*) FROM %s.%s", quotePGIdent(libraryInfo.SchemaName), quotePGIdent(tableName))
+		if err := c.db.Raw(countSQL).Scan(&exactCount).Error; err == nil {
+			rowCount = exactCount
+		}
+
 		tableInfo := TableInfo{
 			ID:               i + 1, // 使用索引作为ID
 			Name:             tableName,
 			Schema:           libraryInfo.SchemaName,
 			Comment:          nil,
-			Size:             "",
-			LiveRowsEstimate: 0,
+			Size:             tableSize,
+			LiveRowsEstimate: rowCount,
 		}
 
 		// 如果需要详细信息，获取表结构

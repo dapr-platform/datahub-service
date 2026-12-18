@@ -148,8 +148,10 @@ func (c *SharingController) GetApiApplications(w http.ResponseWriter, r *http.Re
 	}
 
 	status := r.URL.Query().Get("status")
+	name := r.URL.Query().Get("name")
+	thematicLibraryID := r.URL.Query().Get("thematic_library_id")
 
-	apps, total, err := c.sharingService.GetApiApplications(page, size, status)
+	apps, total, err := c.sharingService.GetApiApplicationsWithFilters(page, size, status, name, thematicLibraryID)
 	if err != nil {
 		render.JSON(w, r, InternalErrorResponse("获取API应用列表失败", err))
 		return

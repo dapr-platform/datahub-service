@@ -445,7 +445,7 @@ func (m *DefaultDataSourceManager) GetStatistics() map[string]interface{} {
 	residentCount := 0
 	onlineCount := 0
 
-	for _, instance := range m.dataSources {
+	for id, instance := range m.dataSources {
 		// 统计类型
 		dsType := instance.GetType()
 		typeCount[dsType]++
@@ -455,11 +455,13 @@ func (m *DefaultDataSourceManager) GetStatistics() map[string]interface{} {
 			residentCount++
 		}
 
-		// 简单的在线检查（不执行完整健康检查）
-		if baseDS, ok := instance.(*BaseDataSource); ok {
-			if baseDS.IsInitialized() && (baseDS.IsStarted() || !baseDS.IsResident()) {
+		// 检查在线状态（优先依据状态表/健康检查记录，兼容未检查状态）
+		if status := m.dataSourceStats[id]; status != nil {
+			if status.HealthStatus == "online" || status.HealthStatus == "ready" {
 				onlineCount++
 			}
+		} else if instance.IsStarted() || !instance.IsResident() {
+			onlineCount++
 		}
 	}
 

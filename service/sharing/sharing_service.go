@@ -18,15 +18,27 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
+type apiKeyUsageAgg struct {
+	UserID     string     `gorm:"column:user_id"`
+	UsageCount int64      `gorm:"column:usage_count"`
+	LastUsedAt *time.Time `gorm:"column:last_used_at"`
+}
+
+const apiKeyUsageStatsCacheTTL = 30 * time.Second
+
 // SharingService 数据共享服务
 type SharingService struct {
-	db *gorm.DB
+	db                 *gorm.DB
+	usageStatsMu       sync.RWMutex
+	usageStatsCache    map[string]apiKeyUsageAgg
+	usageStatsCachedAt time.Time
 }
 
 // NewSharingService 创建数据共享服务实例
@@ -58,6 +70,11 @@ func (s *SharingService) CreateApiApplication(app *models.ApiApplication) error 
 
 // GetApiApplications 获取API应用列表
 func (s *SharingService) GetApiApplications(page, pageSize int, status string) ([]models.ApiApplication, int64, error) {
+	return s.GetApiApplicationsWithFilters(page, pageSize, status, "", "")
+}
+
+// GetApiApplicationsWithFilters 按条件分页获取API应用列表
+func (s *SharingService) GetApiApplicationsWithFilters(page, pageSize int, status, name, thematicLibraryID string) ([]models.ApiApplication, int64, error) {
 	var apps []models.ApiApplication
 	var total int64
 
@@ -66,13 +83,20 @@ func (s *SharingService) GetApiApplications(page, pageSize int, status string) (
 	if status != "" {
 		query = query.Where("status = ?", status)
 	}
+	if name != "" {
+		like := "%" + name + "%"
+		query = query.Where("name ILIKE ? OR path ILIKE ?", like, like)
+	}
+	if thematicLibraryID != "" {
+		query = query.Where("thematic_library_id = ?", thematicLibraryID)
+	}
 
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
 
 	offset := (page - 1) * pageSize
-	if err := query.Offset(offset).Limit(pageSize).Order("created_at DESC").Find(&apps).Error; err != nil {
+	if err := query.Preload("ThematicLibrary").Offset(offset).Limit(pageSize).Order("created_at DESC").Find(&apps).Error; err != nil {
 		return nil, 0, err
 	}
 
@@ -273,6 +297,38 @@ func (s *SharingService) CreateApiKey(name, description string, appIDs []string,
 	return apiKey, fullKey, nil
 }
 
+func (s *SharingService) getApiKeyUsageAggregates() map[string]apiKeyUsageAgg {
+	s.usageStatsMu.RLock()
+	if s.usageStatsCache != nil && time.Since(s.usageStatsCachedAt) < apiKeyUsageStatsCacheTTL {
+		cached := s.usageStatsCache
+		s.usageStatsMu.RUnlock()
+		return cached
+	}
+	s.usageStatsMu.RUnlock()
+
+	var rows []apiKeyUsageAgg
+	if err := s.db.Raw(`
+		SELECT user_id, COUNT(*) AS usage_count, MAX(request_time) AS last_used_at
+		FROM api_usage_logs
+		WHERE user_id IS NOT NULL AND user_id <> ''
+		GROUP BY user_id
+	`).Scan(&rows).Error; err != nil {
+		return nil
+	}
+
+	result := make(map[string]apiKeyUsageAgg, len(rows))
+	for _, row := range rows {
+		result[row.UserID] = row
+	}
+
+	s.usageStatsMu.Lock()
+	s.usageStatsCache = result
+	s.usageStatsCachedAt = time.Now()
+	s.usageStatsMu.Unlock()
+
+	return result
+}
+
 // GetApiKeys 获取所有ApiKey信息（不包含Key本身），可选择按应用过滤
 func (s *SharingService) GetApiKeys(appID string) ([]models.ApiKey, error) {
 	var keys []models.ApiKey
@@ -287,6 +343,20 @@ func (s *SharingService) GetApiKeys(appID string) ([]models.ApiKey, error) {
 	if err := query.Find(&keys).Error; err != nil {
 		return nil, err
 	}
+
+	if agg := s.getApiKeyUsageAggregates(); len(agg) > 0 {
+		for i := range keys {
+			if stat, ok := agg[keys[i].ID]; ok {
+				if stat.UsageCount > keys[i].UsageCount {
+					keys[i].UsageCount = stat.UsageCount
+				}
+				if stat.LastUsedAt != nil && (keys[i].LastUsedAt == nil || stat.LastUsedAt.After(*keys[i].LastUsedAt)) {
+					t := *stat.LastUsedAt
+					keys[i].LastUsedAt = &t
+				}
+			}
+		}
+	}
 	return keys, nil
 }
 
@@ -295,6 +365,17 @@ func (s *SharingService) GetApiKeyByID(keyID string) (*models.ApiKey, error) {
 	var key models.ApiKey
 	if err := s.db.Preload("Applications").First(&key, "id = ?", keyID).Error; err != nil {
 		return nil, err
+	}
+	if agg := s.getApiKeyUsageAggregates(); len(agg) > 0 {
+		if stat, ok := agg[key.ID]; ok {
+			if stat.UsageCount > key.UsageCount {
+				key.UsageCount = stat.UsageCount
+			}
+			if stat.LastUsedAt != nil && (key.LastUsedAt == nil || stat.LastUsedAt.After(*key.LastUsedAt)) {
+				t := *stat.LastUsedAt
+				key.LastUsedAt = &t
+			}
+		}
 	}
 	return &key, nil
 }
@@ -405,10 +486,10 @@ func (s *SharingService) VerifyApiKey(keyValue string) (*models.ApiKey, error) {
 				return nil, errors.New("API Key已过期")
 			}
 
-			// 更新最后使用时间和使用次数
-			s.db.Model(&key).Updates(map[string]interface{}{
+			// 原子累加最后使用时间和使用次数，避免并发丢更新
+			s.db.Model(&models.ApiKey{}).Where("id = ?", key.ID).Updates(map[string]interface{}{
 				"last_used_at": time.Now(),
-				"usage_count":  key.UsageCount + 1,
+				"usage_count":  gorm.Expr("usage_count + 1"),
 			})
 
 			return &key, nil

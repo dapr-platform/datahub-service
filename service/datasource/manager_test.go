@@ -563,6 +563,32 @@ func TestDefaultDataSourceManager_GetStatistics(t *testing.T) {
 	}
 }
 
+func TestDefaultDataSourceManager_GetStatisticsOnlineCount(t *testing.T) {
+	factory := NewDefaultDataSourceFactory()
+	factory.RegisterType("mock", func() DataSourceInterface {
+		return NewMockDataSource("mock", false)
+	})
+	manager := NewDefaultDataSourceManager(factory)
+	ctx := context.Background()
+
+	ds := CreateTestDataSource(TestDataSourceConfig{
+		ID:   "stats-online-1",
+		Type: "mock",
+	})
+	if err := manager.Register(ctx, ds); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+
+	manager.mu.Lock()
+	manager.dataSourceStats["stats-online-1"].HealthStatus = "online"
+	manager.mu.Unlock()
+
+	stats := manager.GetStatistics()
+	if onlineCount, ok := stats["online_count"].(int); !ok || onlineCount != 1 {
+		t.Fatalf("expected online_count = 1, got %v (%T)", stats["online_count"], stats["online_count"])
+	}
+}
+
 // 基准测试
 func BenchmarkDefaultDataSourceManager_Register(b *testing.B) {
 	factory := NewDefaultDataSourceFactory()

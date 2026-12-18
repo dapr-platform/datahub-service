@@ -12,6 +12,8 @@
 package models
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -326,4 +328,90 @@ func validateBasicLibrary(library BasicLibrary) bool {
 	}
 
 	return false
+}
+
+func TestDataSourceMarshalJSONRedactsSecrets(t *testing.T) {
+	ds := DataSource{
+		ID:        "ds-1",
+		LibraryID: "lib-1",
+		Name:      "pg-test",
+		Category:  "db",
+		Type:      "postgresql",
+		ConnectionConfig: JSONB{
+			"host":           "localhost",
+			"port":           5432,
+			"username":       "postgres",
+			"password":       "super-secret-pass",
+			"api_key":        "key-123",
+			"api_key_header": "X-API-Key",
+			"custom_params": map[string]interface{}{
+				"appSecret": "nested-secret",
+				"region":    "cn-hangzhou",
+			},
+		},
+	}
+
+	raw, err := json.Marshal(ds)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	payload := string(raw)
+
+	if strings.Contains(payload, "super-secret-pass") || strings.Contains(payload, "key-123") || strings.Contains(payload, "nested-secret") {
+		t.Fatalf("expected all secrets to be redacted, got %s", payload)
+	}
+	if !strings.Contains(payload, MaskedSecretPlaceholder) {
+		t.Fatalf("expected masked placeholder in JSON output, got %s", payload)
+	}
+	if !strings.Contains(payload, `"username":"postgres"`) || !strings.Contains(payload, `"api_key_header":"X-API-Key"`) {
+		t.Fatalf("expected non-secret fields preserved, got %s", payload)
+	}
+	if ds.ConnectionConfig["password"] != "super-secret-pass" {
+		t.Fatalf("expected original ConnectionConfig not mutated, got %v", ds.ConnectionConfig["password"])
+	}
+}
+
+func TestRestoreMaskedSecrets(t *testing.T) {
+	existing := map[string]interface{}{
+		"host":     "db.internal",
+		"username": "admin",
+		"password": "real-password",
+		"custom_params": map[string]interface{}{
+			"appSecret": "real-app-secret",
+			"mode":      "fast",
+		},
+	}
+	incoming := map[string]interface{}{
+		"host":     "db2.internal",
+		"username": "admin2",
+		"password": MaskedSecretPlaceholder,
+		"custom_params": map[string]interface{}{
+			"appSecret": "",
+			"mode":      "slow",
+		},
+	}
+
+	merged := RestoreMaskedSecrets(incoming, existing)
+	if merged["host"] != "db2.internal" || merged["username"] != "admin2" {
+		t.Fatalf("unexpected non-secret merge result: %+v", merged)
+	}
+	if merged["password"] != "real-password" {
+		t.Fatalf("expected masked password to restore real password, got %v", merged["password"])
+	}
+	sub, ok := merged["custom_params"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected custom_params map, got %T", merged["custom_params"])
+	}
+	if sub["appSecret"] != "real-app-secret" || sub["mode"] != "slow" {
+		t.Fatalf("unexpected nested merge result: %+v", sub)
+	}
+
+	incomingUpdated := map[string]interface{}{
+		"host":     "db2.internal",
+		"password": "new-password",
+	}
+	mergedUpdated := RestoreMaskedSecrets(incomingUpdated, existing)
+	if mergedUpdated["password"] != "new-password" {
+		t.Fatalf("expected explicit new password to override old one, got %v", mergedUpdated["password"])
+	}
 }

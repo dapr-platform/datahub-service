@@ -437,12 +437,32 @@ func (c *DataProxyController) ProxyDataAccess(w http.ResponseWriter, r *http.Req
 	}
 
 	// 18. 记录成功的API使用日志
-	c.logApiUsageWithSize(r, apiInterface.ApiApplicationID, apiKey.ID, proxyResp.StatusCode, time.Since(startTime), "", int64(len(bodyBytes)), int64(responseSize))
+	c.logApiUsageWithSize(r, apiInterface.ApiApplicationID, apiKey.ID, proxyResp.StatusCode, time.Since(startTime), "", estimateRequestSize(r, int64(len(bodyBytes))), int64(responseSize))
+}
+
+// estimateRequestSize 估算HTTP请求总大小（请求行 + 请求头 + 请求体）
+func estimateRequestSize(r *http.Request, bodyLen int64) int64 {
+	if r == nil {
+		return bodyLen
+	}
+	uri := r.URL.RequestURI()
+	size := int64(len(r.Method) + 1 + len(uri) + 1 + len(r.Proto) + 2)
+	for k, vals := range r.Header {
+		for _, v := range vals {
+			size += int64(len(k) + 2 + len(v) + 2)
+		}
+	}
+	if bodyLen > 0 {
+		size += bodyLen
+	} else if r.ContentLength > 0 {
+		size += r.ContentLength
+	}
+	return size
 }
 
 // logApiUsage 记录API使用日志
 func (c *DataProxyController) logApiUsage(r *http.Request, appID, keyID string, statusCode int, duration time.Duration, errorMsg string) {
-	c.logApiUsageWithSize(r, appID, keyID, statusCode, duration, errorMsg, 0, 0)
+	c.logApiUsageWithSize(r, appID, keyID, statusCode, duration, errorMsg, estimateRequestSize(r, 0), 0)
 }
 
 // logApiUsageWithSize 记录带大小信息的API使用日志

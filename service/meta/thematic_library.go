@@ -93,6 +93,8 @@ var ThematicLibraryStatuses = []ThematicLibraryStatus{
 
 // 主题接口类型常量
 const (
+	ThematicInterfaceTypeTable    = "table"
+	ThematicInterfaceTypeView     = "view"
 	ThematicInterfaceTypeRealtime = "realtime"
 	ThematicInterfaceTypeBatch    = "batch"
 )
@@ -104,14 +106,18 @@ type ThematicInterfaceType struct {
 }
 
 var ThematicInterfaceTypes = []ThematicInterfaceType{
+	{ID: ThematicInterfaceTypeTable, Name: "数据表", Description: "数据表类型主题接口"},
+	{ID: ThematicInterfaceTypeView, Name: "视图", Description: "数据库视图类型主题接口"},
 	{ID: ThematicInterfaceTypeRealtime, Name: "实时接口", Description: "提供实时数据访问服务"},
 	{ID: ThematicInterfaceTypeBatch, Name: "批量接口", Description: "提供批量数据处理服务"},
 }
 
 // 主题接口状态常量
 const (
+	ThematicInterfaceStatusDraft    = "draft"
 	ThematicInterfaceStatusActive   = "active"
 	ThematicInterfaceStatusInactive = "inactive"
+	ThematicInterfaceStatusArchived = "archived"
 )
 
 type ThematicInterfaceStatus struct {
@@ -121,8 +127,10 @@ type ThematicInterfaceStatus struct {
 }
 
 var ThematicInterfaceStatuses = []ThematicInterfaceStatus{
+	{ID: ThematicInterfaceStatusDraft, Name: "草稿", Description: "草稿状态，尚未正式启用"},
 	{ID: ThematicInterfaceStatusActive, Name: "激活", Description: "接口正常运行，可以提供服务"},
 	{ID: ThematicInterfaceStatusInactive, Name: "停用", Description: "接口已停用，暂不提供服务"},
+	{ID: ThematicInterfaceStatusArchived, Name: "已归档", Description: "接口已归档，不再提供服务"},
 }
 
 // GetThematicLibraryCategories 获取主题库分类列表

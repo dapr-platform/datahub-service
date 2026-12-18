@@ -17,6 +17,7 @@ import (
 	"datahub-service/service/governance"
 	"datahub-service/service/models"
 	"datahub-service/service/sharing"
+	"math"
 	"net/http"
 	"time"
 
@@ -636,6 +637,87 @@ func (c *DashboardController) getDataQualityStats() DataQualityStats {
 		Order("date ASC").
 		Find(&stats.QualityTrendData)
 
+	// 若尚未生成 DataQualityReport，则从质量任务执行记录和问题记录中聚合实时指标
+	// 注意：QualityTaskExecution/QualityIssueRecord.DeletedAt 为非空 time.Time，不能加 WHERE deleted_at IS NULL
+	if stats.TotalQualityReports == 0 || stats.AvgQualityScore == 0 {
+		var execAvg sql.NullFloat64
+		if err := c.db.Raw(`
+			SELECT AVG(CASE WHEN overall_score <= 1.0 THEN overall_score * 100.0 ELSE overall_score END)
+			FROM (
+				SELECT DISTINCT ON (task_id) overall_score
+				FROM quality_task_executions
+				WHERE status IN ('completed', 'completed_with_issues')
+				ORDER BY task_id, start_time DESC
+			) latest_execs
+		`).Scan(&execAvg).Error; err == nil && execAvg.Valid {
+			stats.AvgQualityScore = math.Round(execAvg.Float64*100) / 100
+		}
+
+		if len(stats.RecentQualityReports) == 0 {
+			c.db.Raw(`
+				SELECT
+					e.id AS report_id,
+					COALESCE(NULLIF(t.name, ''), '质量检查任务') AS report_name,
+					ROUND((CASE WHEN e.overall_score <= 1.0 THEN e.overall_score * 100.0 ELSE e.overall_score END)::numeric, 2)::double precision AS quality_score,
+					e.start_time AS generated_at,
+					COALESCE(t.library_type, '') AS object_type
+				FROM quality_task_executions e
+				LEFT JOIN quality_tasks t ON e.task_id = t.id
+				WHERE e.status IN ('completed', 'completed_with_issues')
+				ORDER BY e.start_time DESC
+				LIMIT 5
+			`).Scan(&stats.RecentQualityReports)
+		}
+
+		if len(stats.QualityTrendData) == 0 {
+			c.db.Raw(`
+				SELECT
+					TO_CHAR(DATE(start_time), 'YYYY-MM-DD') AS date,
+					ROUND(AVG(CASE WHEN overall_score <= 1.0 THEN overall_score * 100.0 ELSE overall_score END)::numeric, 2)::double precision AS avg_score,
+					COALESCE(SUM(issue_count), 0) AS issue_count
+				FROM quality_task_executions
+				WHERE status IN ('completed', 'completed_with_issues')
+				GROUP BY DATE(start_time)
+				ORDER BY DATE(start_time) ASC
+				LIMIT 30
+			`).Scan(&stats.QualityTrendData)
+		}
+	}
+
+	if stats.QualityIssueCount == 0 {
+		var issueRecordCount int64
+		if err := c.db.Raw("SELECT COUNT(*) FROM quality_issue_records").Scan(&issueRecordCount).Error; err == nil && issueRecordCount > 0 {
+			stats.QualityIssueCount = issueRecordCount
+		} else {
+			c.db.Raw(`
+				SELECT COALESCE(SUM(issue_count), 0)
+				FROM (
+					SELECT DISTINCT ON (task_id) issue_count
+					FROM quality_task_executions
+					WHERE status IN ('completed', 'completed_with_issues')
+					ORDER BY task_id, start_time DESC
+				) latest_execs
+			`).Scan(&stats.QualityIssueCount)
+		}
+	}
+
+	if len(stats.IssueTypeStats) == 0 {
+		c.db.Raw(`
+			SELECT issue_type, COUNT(*) AS count
+			FROM quality_issue_records
+			GROUP BY issue_type
+			ORDER BY count DESC
+		`).Scan(&stats.IssueTypeStats)
+	}
+	if len(stats.IssueSeverityStats) == 0 {
+		c.db.Raw(`
+			SELECT severity, COUNT(*) AS count
+			FROM quality_issue_records
+			GROUP BY severity
+			ORDER BY count DESC
+		`).Scan(&stats.IssueSeverityStats)
+	}
+
 	return stats
 }
 
@@ -783,10 +865,24 @@ func (c *DashboardController) getSystemActivityStats() SystemActivityStats {
 		Order("avg_operations DESC").
 		Limit(1).
 		Scan(&peakHour)
-	if peakHour.Hour >= 0 {
+	if peakHour.AvgOperations > 0 {
 		stats.PeakUsageTime = &PeakUsageTimeInfo{
 			Hour:          peakHour.Hour,
 			AvgOperations: peakHour.AvgOperations,
+		}
+	}
+
+	// 当 system_logs 尚未记录操作审计数据时，从 postgrest.users 补充真实账号/启用用户数
+	if stats.TotalUsers == 0 {
+		var totalUsers int64
+		if err := c.db.Raw("SELECT COUNT(*) FROM postgrest.users").Scan(&totalUsers).Error; err == nil {
+			stats.TotalUsers = totalUsers
+		}
+	}
+	if stats.ActiveUsers == 0 {
+		var activeUsers int64
+		if err := c.db.Raw("SELECT COUNT(*) FROM postgrest.users WHERE is_active = true").Scan(&activeUsers).Error; err == nil {
+			stats.ActiveUsers = activeUsers
 		}
 	}
 

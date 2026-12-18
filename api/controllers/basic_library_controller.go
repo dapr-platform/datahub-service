@@ -664,6 +664,9 @@ func (c *BasicLibraryController) GetDataSourceList(w http.ResponseWriter, r *htt
 	page := 1
 	size := 10
 	libraryID := r.URL.Query().Get("library_id")
+	if libraryID == "" {
+		libraryID = r.URL.Query().Get("libraryId")
+	}
 	category := r.URL.Query().Get("category")
 	source_type := r.URL.Query().Get("type")
 	status := r.URL.Query().Get("status")
@@ -744,6 +747,9 @@ func (c *BasicLibraryController) GetDataInterfaceList(w http.ResponseWriter, r *
 	page := 1
 	size := 10
 	libraryID := r.URL.Query().Get("library_id")
+	if libraryID == "" {
+		libraryID = r.URL.Query().Get("libraryId")
+	}
 	dataSourceID := r.URL.Query().Get("data_source_id")
 	interfaceType := r.URL.Query().Get("interface_type")
 	status := r.URL.Query().Get("status")

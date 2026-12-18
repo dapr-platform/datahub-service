@@ -220,8 +220,35 @@ func (s *Service) GetDataSourceList(page, pageSize int, libraryID, category, sou
 	err := query.Preload("BasicLibrary").
 		Order("created_at DESC").
 		Offset(offset).Limit(pageSize).Find(&dataSources).Error
+	if err != nil {
+		return dataSources, total, err
+	}
 
-	return dataSources, total, err
+	// 批量补充数据源实时/最近测试状态信息
+	if len(dataSources) > 0 {
+		dsIDs := make([]string, len(dataSources))
+		for i, ds := range dataSources {
+			dsIDs[i] = ds.ID
+		}
+		var statuses []models.DataSourceStatus
+		if err := s.db.Where("data_source_id IN ?", dsIDs).Find(&statuses).Error; err == nil {
+			statusMap := make(map[string]models.DataSourceStatus, len(statuses))
+			for _, st := range statuses {
+				statusMap[st.DataSourceID] = st
+			}
+			for i := range dataSources {
+				if st, ok := statusMap[dataSources[i].ID]; ok {
+					dataSources[i].OnlineStatus = st.Status
+					dataSources[i].LastTestTime = st.LastTestTime
+					dataSources[i].LastErrorTime = st.LastErrorTime
+					dataSources[i].HealthScore = st.HealthScore
+					dataSources[i].ErrorMessage = st.ErrorMessage
+				}
+			}
+		}
+	}
+
+	return dataSources, total, nil
 }
 
 // GetDataInterfaceList 获取数据接口列表

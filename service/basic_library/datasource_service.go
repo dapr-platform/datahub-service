@@ -113,8 +113,22 @@ func (s *DatasourceService) UpdateDataSource(id string, updates map[string]inter
 	// 记录原状态
 	originalStatus := dataSource.Status
 
-	// 如果更新配置，验证配置
-	if connectionConfig, exists := updates["connection_config"]; exists {
+	// 如果更新配置，保留未修改的脱敏凭据并验证配置
+	if rawConfig, exists := updates["connection_config"]; exists {
+		var incomingConfig map[string]interface{}
+		switch cfg := rawConfig.(type) {
+		case map[string]interface{}:
+			incomingConfig = cfg
+		case models.JSONB:
+			incomingConfig = map[string]interface{}(cfg)
+		}
+		if incomingConfig == nil {
+			return fmt.Errorf("无效的连接配置格式")
+		}
+
+		mergedConfig := models.RestoreMaskedSecrets(incomingConfig, map[string]interface{}(dataSource.ConnectionConfig))
+		updates["connection_config"] = models.JSONB(mergedConfig)
+
 		dataType := dataSource.Type
 		if newType, exists3 := updates["type"]; exists3 {
 			dataType = newType.(string)
@@ -122,12 +136,17 @@ func (s *DatasourceService) UpdateDataSource(id string, updates map[string]inter
 
 		var paramsConfig map[string]interface{}
 		if paramsConfigUpdate, exists2 := updates["params_config"]; exists2 {
-			paramsConfig = paramsConfigUpdate.(map[string]interface{})
+			switch pcfg := paramsConfigUpdate.(type) {
+			case map[string]interface{}:
+				paramsConfig = pcfg
+			case models.JSONB:
+				paramsConfig = map[string]interface{}(pcfg)
+			}
 		}
 
 		validationResult, err := s.validationService.ValidateDataSourceConfig(
 			dataType,
-			connectionConfig.(map[string]interface{}),
+			mergedConfig,
 			paramsConfig,
 		)
 		if err != nil {
@@ -419,6 +438,10 @@ func (s *DatasourceService) testDataPreview(dataSource *models.DataSource, confi
 // updateDataSourceStatus 更新数据源状态
 func (s *DatasourceService) updateDataSourceStatus(dataSourceID, status string, lastTestTime, lastErrorTime *time.Time) error {
 	now := time.Now()
+	healthScore := 0
+	if status == "online" {
+		healthScore = 100
+	}
 
 	// 查找现有状态记录
 	var statusRecord models.DataSourceStatus
@@ -430,6 +453,7 @@ func (s *DatasourceService) updateDataSourceStatus(dataSourceID, status string, 
 			DataSourceID: dataSourceID,
 			Status:       status,
 			LastTestTime: &now,
+			HealthScore:  healthScore,
 			UpdatedAt:    now,
 		}
 		if lastErrorTime != nil {
@@ -444,6 +468,7 @@ func (s *DatasourceService) updateDataSourceStatus(dataSourceID, status string, 
 	updates := map[string]interface{}{
 		"status":         status,
 		"last_test_time": &now,
+		"health_score":   healthScore,
 		"updated_at":     now,
 	}
 
