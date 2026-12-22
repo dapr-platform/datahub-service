@@ -226,17 +226,28 @@ func (qb *QueryBuilder) buildDatabaseTestRequest(parameters map[string]interface
 				query = queryStr
 			}
 		}
+		if query == "" {
+			if qType := cast.ToString(interfaceConfig[meta.DataInterfaceConfigFieldQueryType]); qType == "custom" {
+				if q, exists := interfaceConfig[meta.DataInterfaceConfigFieldCustomSQL]; exists {
+					if queryStr, ok := q.(string); ok && strings.TrimSpace(queryStr) != "" {
+						query = strings.TrimSpace(queryStr)
+					}
+				}
+			}
+		}
 
 		// 尝试获取表名
 		if query == "" {
 			if tableName, exists := interfaceConfig[meta.DataInterfaceConfigFieldTableName]; exists {
-				if tableStr, ok := tableName.(string); ok {
+				if tableStr, ok := tableName.(string); ok && strings.TrimSpace(tableStr) != "" {
+					schema := cast.ToString(interfaceConfig[meta.DataSourceFieldSchema])
+					tableRef := buildTableRef(qb.dataSource.Type, schema, tableStr)
 					// 构建基本的SELECT查询
 					limit := 5
 					if l, exists := parameters["limit"]; exists {
 						limit = cast.ToInt(l)
 					}
-					query = fmt.Sprintf("SELECT * FROM %s LIMIT %d", tableStr, limit)
+					query = fmt.Sprintf("SELECT * FROM %s LIMIT %d", tableRef, limit)
 				}
 			}
 		}
@@ -247,6 +258,8 @@ func (qb *QueryBuilder) buildDatabaseTestRequest(parameters map[string]interface
 		switch qb.dataSource.Type {
 		case meta.DataSourceTypeDBPostgreSQL:
 			query = "SELECT 1 as test_id, 'PostgreSQL测试数据' as test_name, CURRENT_TIMESTAMP as test_time"
+		case meta.DataSourceTypeDBMySQL:
+			query = "SELECT 1 as test_id, 'MySQL测试数据' as test_name, CURRENT_TIMESTAMP as test_time"
 		default:
 			query = "SELECT 1 as test_id, '数据库测试数据' as test_name"
 		}
@@ -676,6 +689,45 @@ func (qb *QueryBuilder) buildMessagingTestRequest(parameters map[string]interfac
 	return request, nil
 }
 
+// quoteMySQLIdentifier 使用反引号转义MySQL标识符（支持 schema.table 形式）
+func quoteMySQLIdentifier(ident string) string {
+	parts := strings.Split(strings.TrimSpace(ident), ".")
+	quoted := make([]string, 0, len(parts))
+	for _, p := range parts {
+		clean := strings.Trim(strings.TrimSpace(p), "`")
+		if clean == "" {
+			continue
+		}
+		clean = strings.ReplaceAll(clean, "`", "``")
+		quoted = append(quoted, "`"+clean+"`")
+	}
+	return strings.Join(quoted, ".")
+}
+
+// buildTableRef 根据数据源类型构建表引用（MySQL忽略public schema并使用反引号）
+func buildTableRef(dsType, schema, tableName string) string {
+	tableName = strings.TrimSpace(tableName)
+	schema = strings.TrimSpace(schema)
+	if dsType == meta.DataSourceTypeDBMySQL {
+		if schema != "" && !strings.EqualFold(schema, "public") && !strings.Contains(tableName, ".") {
+			return quoteMySQLIdentifier(schema + "." + tableName)
+		}
+		return quoteMySQLIdentifier(tableName)
+	}
+	if schema != "" && !strings.Contains(tableName, ".") {
+		return fmt.Sprintf("%s.%s", schema, tableName)
+	}
+	return tableName
+}
+
+// quoteIncrementalField 根据数据源类型转义增量字段名
+func quoteIncrementalField(dsType, field string) string {
+	if dsType == meta.DataSourceTypeDBMySQL {
+		return quoteMySQLIdentifier(field)
+	}
+	return field
+}
+
 // formatTimeForSQL 格式化时间值为SQL字符串
 func formatTimeForSQL(value interface{}) string {
 	switch v := value.(type) {
@@ -693,7 +745,7 @@ func formatTimeForSQL(value interface{}) string {
 		}
 		// 如果不是时间格式，直接返回字符串
 		return fmt.Sprintf("'%s'", v)
-	case int, int64, float64:
+	case int, int32, int64, uint, uint32, uint64, float64:
 		return fmt.Sprintf("%v", v)
 	default:
 		// 尝试转换为字符串
@@ -713,21 +765,39 @@ func (qb *QueryBuilder) buildDatabaseFullRequest(parameters map[string]interface
 	// 尝试获取自定义查询
 	if q, exists := interfaceConfig["query"]; exists {
 		if queryStr, ok := q.(string); ok {
-			query = queryStr
+			query = strings.TrimSpace(queryStr)
+		}
+	}
+	if query == "" {
+		if qType := cast.ToString(interfaceConfig[meta.DataInterfaceConfigFieldQueryType]); qType == "custom" {
+			if q, exists := interfaceConfig[meta.DataInterfaceConfigFieldCustomSQL]; exists {
+				if queryStr, ok := q.(string); ok && strings.TrimSpace(queryStr) != "" {
+					query = strings.TrimSpace(queryStr)
+				}
+			}
 		}
 	}
 
 	// 如果没有自定义查询，从表名构建
 	if query == "" {
 		if tableName, exists := interfaceConfig[meta.DataInterfaceConfigFieldTableName]; exists {
-			if tableStr, ok := tableName.(string); ok {
-				query = fmt.Sprintf("SELECT * FROM %s", tableStr)
+			if tableStr, ok := tableName.(string); ok && strings.TrimSpace(tableStr) != "" {
+				schema := cast.ToString(interfaceConfig[meta.DataSourceFieldSchema])
+				tableRef := buildTableRef(qb.dataSource.Type, schema, tableStr)
+				query = fmt.Sprintf("SELECT * FROM %s", tableRef)
 			}
 		}
 	}
 
 	if query == "" {
 		return nil, fmt.Errorf("无法构建数据库查询")
+	}
+
+	// 支持 order_by 配置（避免重复添加 ORDER BY）
+	if orderBy := strings.TrimSpace(cast.ToString(interfaceConfig[meta.DataInterfaceConfigFieldOrderBy])); orderBy != "" {
+		if !strings.Contains(strings.ToUpper(query), "ORDER BY") {
+			query = fmt.Sprintf("%s ORDER BY %s", query, orderBy)
+		}
 	}
 
 	allParams := make(map[string]interface{})
@@ -1144,15 +1214,26 @@ func (qb *QueryBuilder) buildDatabaseIncrementalRequest(incrementalParams *Incre
 	// 尝试获取自定义查询
 	if q, exists := interfaceConfig["query"]; exists {
 		if queryStr, ok := q.(string); ok {
-			baseQuery = queryStr
+			baseQuery = strings.TrimSpace(queryStr)
+		}
+	}
+	if baseQuery == "" {
+		if qType := cast.ToString(interfaceConfig[meta.DataInterfaceConfigFieldQueryType]); qType == "custom" {
+			if q, exists := interfaceConfig[meta.DataInterfaceConfigFieldCustomSQL]; exists {
+				if queryStr, ok := q.(string); ok && strings.TrimSpace(queryStr) != "" {
+					baseQuery = strings.TrimSpace(queryStr)
+				}
+			}
 		}
 	}
 
 	// 如果没有自定义查询，从表名构建
 	if baseQuery == "" {
 		if tableName, exists := interfaceConfig[meta.DataInterfaceConfigFieldTableName]; exists {
-			if tableStr, ok := tableName.(string); ok {
-				baseQuery = fmt.Sprintf("SELECT * FROM %s", tableStr)
+			if tableStr, ok := tableName.(string); ok && strings.TrimSpace(tableStr) != "" {
+				schema := cast.ToString(interfaceConfig[meta.DataSourceFieldSchema])
+				tableRef := buildTableRef(qb.dataSource.Type, schema, tableStr)
+				baseQuery = fmt.Sprintf("SELECT * FROM %s", tableRef)
 			}
 		}
 	}
@@ -1172,20 +1253,21 @@ func (qb *QueryBuilder) buildDatabaseIncrementalRequest(incrementalParams *Incre
 		comparisonOp = ">"
 	}
 
-	// 格式化增量值
+	// 格式化增量值与字段名
 	formattedValue := formatTimeForSQL(incrementalParams.LastSyncValue)
+	fieldRef := quoteIncrementalField(qb.dataSource.Type, incrementalParams.IncrementalKey)
 
 	// 构建完整的增量查询
 	var query string
 	if strings.Contains(strings.ToUpper(baseQuery), "WHERE") {
-		query = fmt.Sprintf("%s AND %s %s %s", baseQuery, incrementalParams.IncrementalKey, comparisonOp, formattedValue)
+		query = fmt.Sprintf("%s AND %s %s %s", baseQuery, fieldRef, comparisonOp, formattedValue)
 	} else {
-		query = fmt.Sprintf("%s WHERE %s %s %s", baseQuery, incrementalParams.IncrementalKey, comparisonOp, formattedValue)
+		query = fmt.Sprintf("%s WHERE %s %s %s", baseQuery, fieldRef, comparisonOp, formattedValue)
 	}
 
 	// 添加排序
 	if !strings.Contains(strings.ToUpper(baseQuery), "ORDER BY") {
-		query = fmt.Sprintf("%s ORDER BY %s ASC", query, incrementalParams.IncrementalKey)
+		query = fmt.Sprintf("%s ORDER BY %s ASC", query, fieldRef)
 	}
 
 	// 添加批量限制

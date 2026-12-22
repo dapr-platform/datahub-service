@@ -118,6 +118,11 @@ func (r *DataSourceRegistry) registerBuiltinTypes() {
 		r.logger.Printf("注册PostgreSQL数据源失败: %v", err)
 	}
 
+	// 注册MySQL数据源
+	if err := r.factory.RegisterType(meta.DataSourceTypeDBMySQL, NewMySQLDataSource); err != nil {
+		r.logger.Printf("注册MySQL数据源失败: %v", err)
+	}
+
 	// 注册HTTP认证数据源
 	if err := r.factory.RegisterType(meta.DataSourceTypeApiHTTPWithAuth, NewHTTPAuthDataSource); err != nil {
 		r.logger.Printf("注册HTTP认证数据源失败: %v", err)

@@ -17,6 +17,8 @@ import (
 	"datahub-service/service/models"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cast"
@@ -196,9 +198,25 @@ func (ops *ExecuteOperations) ExecuteSync(ctx context.Context, interfaceInfo Int
 					slog.Warn("ExecuteSync - 获取最后同步值失败，将使用全量同步", "error", err)
 					syncStrategy = "full"
 				} else if lastValue == nil {
-					// 表为空或无数据，退化为全量同步
-					slog.Info("ExecuteSync - 本地表为空或无数据，退化为全量同步", "source_field", sourceFieldName)
-					syncStrategy = "full"
+					// 如果启用了数值型增量字段且启用了批量限制，使用keyset分页从initial_value(默认0)开始避免OFFSET性能退化
+					fieldType := strings.ToLower(cast.ToString(configMap["field_type"]))
+					limitEnabled := false
+					if lc, ok := interfaceConfig[meta.DataInterfaceConfigFieldLimitConfig].(map[string]interface{}); ok {
+						limitEnabled = cast.ToBool(lc["enabled"])
+					}
+					if fieldType == "number" && limitEnabled {
+						initialVal := int64(0)
+						if rawInit, ok := configMap["initial_value"]; ok && rawInit != nil && strings.TrimSpace(cast.ToString(rawInit)) != "" {
+							initialVal = cast.ToInt64(rawInit)
+						}
+						lastSyncValue = initialVal
+						incrementalKey = sourceFieldName
+						slog.Info("ExecuteSync - 本地表为空，使用数值型Keyset增量分页初始化", "source_field", sourceFieldName, "initial_value", initialVal)
+					} else {
+						// 表为空或无数据，退化为全量同步
+						slog.Info("ExecuteSync - 本地表为空或无数据，退化为全量同步", "source_field", sourceFieldName)
+						syncStrategy = "full"
+					}
 				} else {
 					lastSyncValue = lastValue
 					incrementalKey = sourceFieldName
@@ -434,8 +452,8 @@ func (ops *ExecuteOperations) ExecuteBatchSync(ctx context.Context, interfaceInf
 		currentPage++
 
 		// 防止无限循环
-		if currentPage > 1000 {
-			slog.Warn("ExecuteBatchSync - 达到最大批次限制(1000)，停止数据同步")
+		if currentPage > 100000 {
+			slog.Warn("ExecuteBatchSync - 达到最大批次限制(100000)，停止数据同步")
 			allWarnings = append(allWarnings, "达到最大批次限制，可能还有更多数据未同步")
 			break
 		}
@@ -659,9 +677,21 @@ func (ops *ExecuteOperations) ExecuteBatchSyncWithStrategy(ctx context.Context, 
 				"last_sync_value", lastSyncValue,
 				"comparison_type", "gt")
 		} else {
-			// 如果是增量策略但没有lastSyncValue，退化为全量同步
-			slog.Info("ExecuteBatchSyncWithStrategy - 增量同步但无最后同步值，退化为全量同步")
-			syncStrategy = "full"
+			// 如果是增量策略但没有lastSyncValue，尝试数值型keyset初始化或退化为全量同步
+			fieldType := ""
+			if incCfg, ok := interfaceInfo.GetInterfaceConfig()["incremental_config"].(map[string]interface{}); ok {
+				fieldType = strings.ToLower(cast.ToString(incCfg["field_type"]))
+			}
+			if fieldType == "number" && incrementalKey != "" {
+				lastSyncValue = int64(0)
+				syncParams["incremental_field"] = incrementalKey
+				syncParams["last_sync_value"] = lastSyncValue
+				syncParams["comparison_type"] = "gt"
+				slog.Info("ExecuteBatchSyncWithStrategy - 数值型增量同步无最后值，从0开始Keyset分页", "incremental_key", incrementalKey)
+			} else {
+				slog.Info("ExecuteBatchSyncWithStrategy - 增量同步但无最后同步值，退化为全量同步")
+				syncStrategy = "full"
+			}
 		}
 	}
 
@@ -764,18 +794,33 @@ func (ops *ExecuteOperations) ExecuteBatchSyncWithStrategy(ctx context.Context, 
 		}
 
 		totalRows += batchRows
-		slog.Debug("ExecuteBatchSyncWithStrategy - 批次完成", "batch", currentPage, "batch_rows", batchRows, "total_rows", totalRows)
+		batchLen := len(batchData)
+		slog.Debug("ExecuteBatchSyncWithStrategy - 批次完成", "batch", currentPage, "batch_len", batchLen, "batch_rows", batchRows, "total_rows", totalRows)
+
+		// 在增量模式下推进游标 last_sync_value，防止重复拉取同一批数据
+		cursorAdvanced := true
+		if syncStrategy == "incremental" && incrementalKey != "" {
+			nextCursor, advanced := computeNextIncrementalCursor(batchData, incrementalKey, syncParams["last_sync_value"])
+			cursorAdvanced = advanced
+			if advanced {
+				syncParams["last_sync_value"] = nextCursor
+				lastSyncValue = nextCursor
+			} else {
+				slog.Warn("ExecuteBatchSyncWithStrategy - 增量游标未推进，停止循环以防止死循环",
+					"incremental_key", incrementalKey, "last_sync_value", syncParams["last_sync_value"])
+			}
+		}
 
 		// 显式释放批次数据，帮助GC
 		batchData = nil
 
-		if batchRows < int64(batchSize) {
+		if batchLen < batchSize || !cursorAdvanced {
 			hasMoreData = false
 		}
 
 		currentPage++
 
-		if currentPage > 1000 {
+		if currentPage > 100000 {
 			allWarnings = append(allWarnings, "达到最大批次限制，可能还有更多数据未同步")
 			break
 		}
@@ -815,4 +860,128 @@ func (ops *ExecuteOperations) limitDataRows(data []map[string]interface{}, limit
 		return data
 	}
 	return data[:limit]
+}
+
+// computeNextIncrementalCursor 从当前批次数据中计算下一个增量游标值
+func computeNextIncrementalCursor(batch []map[string]interface{}, incrementalKey string, prevCursor interface{}) (interface{}, bool) {
+	if len(batch) == 0 || incrementalKey == "" {
+		return prevCursor, false
+	}
+
+	var maxVal interface{}
+	for _, row := range batch {
+		val, exists := row[incrementalKey]
+		if !exists || val == nil {
+			continue
+		}
+		if maxVal == nil || compareCursorValues(val, maxVal) > 0 {
+			maxVal = val
+		}
+	}
+
+	if maxVal == nil {
+		return prevCursor, false
+	}
+	if prevCursor != nil && compareCursorValues(maxVal, prevCursor) <= 0 {
+		return prevCursor, false
+	}
+	return maxVal, true
+}
+
+// compareCursorValues 比较两个增量游标值，支持整数、无符号整数、浮点、时间和字符串
+func compareCursorValues(a, b interface{}) int {
+	if fa, okA := toComparableFloatOrInt(a); okA {
+		if fb, okB := toComparableFloatOrInt(b); okB {
+			if fa.isInt && fb.isInt {
+				if fa.i < fb.i {
+					return -1
+				}
+				if fa.i > fb.i {
+					return 1
+				}
+				return 0
+			}
+			if fa.isUint && fb.isUint {
+				if fa.u < fb.u {
+					return -1
+				}
+				if fa.u > fb.u {
+					return 1
+				}
+				return 0
+			}
+			if fa.f < fb.f {
+				return -1
+			}
+			if fa.f > fb.f {
+				return 1
+			}
+			return 0
+		}
+	}
+
+	if ta, okA := a.(time.Time); okA {
+		if tb, okB := b.(time.Time); okB {
+			if ta.Before(tb) {
+				return -1
+			}
+			if ta.After(tb) {
+				return 1
+			}
+			return 0
+		}
+	}
+
+	sa := cast.ToString(a)
+	sb := cast.ToString(b)
+	return strings.Compare(sa, sb)
+}
+
+type comparableNumber struct {
+	isInt  bool
+	isUint bool
+	i      int64
+	u      uint64
+	f      float64
+}
+
+func toComparableFloatOrInt(v interface{}) (comparableNumber, bool) {
+	switch n := v.(type) {
+	case int:
+		return comparableNumber{isInt: true, i: int64(n), f: float64(n)}, true
+	case int8:
+		return comparableNumber{isInt: true, i: int64(n), f: float64(n)}, true
+	case int16:
+		return comparableNumber{isInt: true, i: int64(n), f: float64(n)}, true
+	case int32:
+		return comparableNumber{isInt: true, i: int64(n), f: float64(n)}, true
+	case int64:
+		return comparableNumber{isInt: true, i: n, f: float64(n)}, true
+	case uint:
+		return comparableNumber{isUint: true, u: uint64(n), f: float64(n)}, true
+	case uint8:
+		return comparableNumber{isUint: true, u: uint64(n), f: float64(n)}, true
+	case uint16:
+		return comparableNumber{isUint: true, u: uint64(n), f: float64(n)}, true
+	case uint32:
+		return comparableNumber{isUint: true, u: uint64(n), f: float64(n)}, true
+	case uint64:
+		return comparableNumber{isUint: true, u: n, f: float64(n)}, true
+	case float32:
+		return comparableNumber{f: float64(n)}, true
+	case float64:
+		return comparableNumber{f: n}, true
+	case string:
+		s := strings.TrimSpace(n)
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return comparableNumber{isInt: true, i: i, f: float64(i)}, true
+		}
+		if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return comparableNumber{isUint: true, u: u, f: float64(u)}, true
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return comparableNumber{f: f}, true
+		}
+	}
+	return comparableNumber{}, false
 }

@@ -289,6 +289,7 @@ const (
 
 const (
 	DataSourceTypeDBPostgreSQL      = "postgresql"
+	DataSourceTypeDBMySQL           = "mysql"
 	DataSourceTypeApiHTTP           = "http"
 	DataSourceTypeApiHTTPWithAuth   = "http_with_auth"
 	DataSourceTypeMessagingMQTT     = "mqtt"
@@ -455,6 +456,126 @@ func initializeDefaultTypes() {
 		},
 		SupportedFeatures: []string{"batch_query", "real_time_sync", "transaction", "json_support"},
 		Documentation:     "PostgreSQL是一个功能强大的开源对象关系型数据库系统",
+		IsActive:          true,
+	}
+
+	// MySQL 数据源
+	mysql := &DataSourceTypeDefinition{
+		ID:          DataSourceTypeDBMySQL,
+		Category:    DataSourceCategoryDatabase,
+		Type:        DataSourceTypeDBMySQL,
+		Name:        "MySQL",
+		Description: "MySQL关系型数据库（支持MySQL 5.7/8.0）",
+		Icon:        "mysql",
+		MetaConfig: []DataSourceConfigField{
+			{
+				Name:         DataSourceFieldHost,
+				DisplayName:  "主机",
+				Type:         "string",
+				Required:     true,
+				DefaultValue: "localhost",
+				Description:  "数据库服务器地址",
+				Pattern:      `^[a-zA-Z0-9.-]+$`,
+				Group:        "连接配置",
+			},
+			{
+				Name:         DataSourceFieldPort,
+				DisplayName:  "端口",
+				Type:         "number",
+				Required:     true,
+				DefaultValue: float64(3306),
+				Description:  "数据库端口号",
+				Min:          1,
+				Max:          65535,
+				Group:        "连接配置",
+			},
+			{
+				Name:         DataSourceFieldDatabase,
+				DisplayName:  "数据库",
+				Type:         "string",
+				Required:     true,
+				DefaultValue: "",
+				Description:  "数据库名称",
+				Group:        "连接配置",
+			},
+			{
+				Name:         DataSourceFieldUsername,
+				DisplayName:  "用户名",
+				Type:         "string",
+				Required:     true,
+				DefaultValue: "root",
+				Description:  "数据库用户名",
+				Group:        "认证配置",
+			},
+			{
+				Name:        DataSourceFieldPassword,
+				DisplayName: "密码",
+				Type:        "string",
+				Required:    true,
+				Description: "数据库密码",
+				Group:       "认证配置",
+			},
+			{
+				Name:         DataSourceFieldCharset,
+				DisplayName:  "字符集",
+				Type:         "string",
+				Required:     false,
+				DefaultValue: "utf8mb4",
+				Description:  "连接字符集",
+				Group:        "连接配置",
+			},
+			{
+				Name:         DataSourceFieldSSLMode,
+				DisplayName:  "SSL模式",
+				Type:         "enum",
+				Required:     false,
+				DefaultValue: "false",
+				Description:  "TLS/SSL连接模式",
+				Options:      []string{"false", "true", "skip-verify", "preferred"},
+				Group:        "安全配置",
+			},
+		},
+		ParamsConfig: []DataSourceConfigField{
+			{
+				Name:         DataSourceFieldTimeout,
+				DisplayName:  "超时时间(秒)",
+				Type:         "number",
+				Required:     false,
+				DefaultValue: float64(30),
+				Description:  "连接超时时间",
+				Min:          1,
+				Max:          300,
+				Group:        "性能配置",
+			},
+			{
+				Name:         DataSourceFieldMaxConnections,
+				DisplayName:  "最大连接数",
+				Type:         "number",
+				Required:     false,
+				DefaultValue: float64(100),
+				Description:  "连接池最大连接数",
+				Min:          1,
+				Max:          1000,
+				Group:        "性能配置",
+			},
+		},
+		Examples: []DataSourceExample{
+			{
+				Name:        "MySQL 8.0 数据库",
+				Description: "连接MySQL 8.0数据库",
+				ConnectionConfig: map[string]interface{}{
+					DataSourceFieldHost:     "localhost",
+					DataSourceFieldPort:     3306,
+					DataSourceFieldDatabase: "univ",
+					DataSourceFieldUsername: "root",
+					DataSourceFieldPassword: "your_password",
+					DataSourceFieldCharset:  "utf8mb4",
+					DataSourceFieldSSLMode:  "false",
+				},
+			},
+		},
+		SupportedFeatures: []string{"batch_query", "real_time_sync", "transaction", "json_support"},
+		Documentation:     "MySQL是一个广泛使用的开源关系型数据库管理系统，支持MySQL 5.7及8.0+",
 		IsActive:          true,
 	}
 
@@ -881,6 +1002,7 @@ func initializeDefaultTypes() {
 
 	// 注册所有类型
 	DataSourceTypes[postgresql.ID] = postgresql
+	DataSourceTypes[mysql.ID] = mysql
 	DataSourceTypes[httpNoAuth.ID] = httpNoAuth
 	DataSourceTypes[httpWithAuth.ID] = httpWithAuth
 	DataSourceTypes[mqtt.ID] = mqtt

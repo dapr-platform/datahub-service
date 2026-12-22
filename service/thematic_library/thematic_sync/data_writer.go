@@ -15,6 +15,7 @@ import (
 	"datahub-service/service/models"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -313,7 +314,7 @@ func (dw *DataWriter) getFieldConfigsFromInterface(thematicInterface *models.The
 
 // batchWriteRecordsWithConfigs 批量写入记录 - 支持字段配置
 func (dw *DataWriter) batchWriteRecordsWithConfigs(fullTableName string, primaryKeyFields []string, processedRecords []map[string]interface{}, fieldConfigs map[string]FieldConfig, result *SyncExecutionResult) error {
-	batchSize := 100 // 批处理大小
+	batchSize := 1000 // 批处理大小
 	insertedCount := int64(0)
 	updatedCount := int64(0)
 
@@ -340,83 +341,111 @@ func (dw *DataWriter) batchWriteRecordsWithConfigs(fullTableName string, primary
 	return nil
 }
 
-// writeBatchWithConfigs 写入一个批次的记录 - 支持字段配置
+// writeBatchWithConfigs 写入一个批次的记录 - 使用事务内多行批量UPSERT
 func (dw *DataWriter) writeBatchWithConfigs(fullTableName string, primaryKeyFields []string, batch []map[string]interface{}, fieldConfigs map[string]FieldConfig) (int64, int64, error) {
-	insertedCount := int64(0)
-	updatedCount := int64(0)
+	const maxParams = 30000
+	validRecords := make([]map[string]interface{}, 0, len(batch))
+	colSet := make(map[string]struct{})
 
 	for _, record := range batch {
 		if len(record) == 0 {
 			continue
 		}
-
-		// 过滤并验证字段：只保留有效的字段
 		validRecord := dw.filterValidFields(record)
 		if len(validRecord) == 0 {
 			slog.Warn("记录中没有有效字段，跳过写入")
 			continue
 		}
-
-		// 根据字段配置确保必需字段有值
 		validRecord = dw.ensureRequiredFieldsByConfig(validRecord, fieldConfigs)
-
-		// 构建插入SQL
-		columns := make([]string, 0, len(validRecord))
-		placeholders := make([]string, 0, len(validRecord))
-		values := make([]interface{}, 0, len(validRecord))
-
-		paramIndex := 1
-		for k, v := range validRecord {
-			if k != "" { // 过滤空列名
-				columns = append(columns, k)
-				placeholders = append(placeholders, fmt.Sprintf("$%d", paramIndex))
-
-				// 根据字段配置进行智能转换
-				if config, exists := fieldConfigs[k]; exists {
-					convertedValue := dw.convertValueByFieldType(v, config.DataType)
-					values = append(values, convertedValue)
-				} else {
-					values = append(values, dw.convertValueForDatabase(v))
-				}
-				paramIndex++
+		validRecords = append(validRecords, validRecord)
+		for k := range validRecord {
+			if k != "" {
+				colSet[k] = struct{}{}
 			}
-		}
-
-		if len(columns) == 0 {
-			continue
-		}
-
-		updateClause := dw.generateUpdateClauseWithPrimaryKeys(columns, primaryKeyFields)
-		conflictColumns := dw.buildConflictColumns(primaryKeyFields)
-		var sql string
-		if updateClause != "" {
-			sql = fmt.Sprintf("INSERT INTO %s (\"%s\") VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s",
-				fullTableName,
-				strings.Join(columns, "\", \""),
-				strings.Join(placeholders, ", "),
-				conflictColumns,
-				updateClause)
-		} else {
-			// 如果没有可更新的列，使用DO NOTHING
-			sql = fmt.Sprintf("INSERT INTO %s (\"%s\") VALUES (%s) ON CONFLICT (%s) DO NOTHING",
-				fullTableName,
-				strings.Join(columns, "\", \""),
-				strings.Join(placeholders, ", "),
-				conflictColumns)
-		}
-
-		// 执行SQL
-		result := dw.db.Exec(sql, values...)
-		if result.Error != nil {
-			return insertedCount, updatedCount, fmt.Errorf("写入数据到表 %s 失败: %w", fullTableName, result.Error)
-		}
-
-		// 统计插入和更新数量（简化处理，实际应该根据SQL执行结果判断）
-		if result.RowsAffected > 0 {
-			insertedCount++
 		}
 	}
 
+	if len(validRecords) == 0 || len(colSet) == 0 {
+		return 0, 0, nil
+	}
+
+	columns := make([]string, 0, len(colSet))
+	for k := range colSet {
+		columns = append(columns, k)
+	}
+	sort.Strings(columns)
+
+	var conflictClause string
+	if len(primaryKeyFields) > 0 {
+		updateClause := dw.generateUpdateClauseWithPrimaryKeys(columns, primaryKeyFields)
+		conflictColumns := dw.buildConflictColumns(primaryKeyFields)
+		if updateClause != "" {
+			conflictClause = fmt.Sprintf(" ON CONFLICT (%s) DO UPDATE SET %s", conflictColumns, updateClause)
+		} else {
+			conflictClause = fmt.Sprintf(" ON CONFLICT (%s) DO NOTHING", conflictColumns)
+		}
+	}
+
+	rowsPerChunk := maxParams / len(columns)
+	if rowsPerChunk < 1 {
+		rowsPerChunk = 1
+	} else if rowsPerChunk > 1000 {
+		rowsPerChunk = 1000
+	}
+
+	colList := `"` + strings.Join(columns, `", "`) + `"`
+	insertedCount := int64(0)
+	updatedCount := int64(0)
+
+	err := dw.db.Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(validRecords); start += rowsPerChunk {
+			end := start + rowsPerChunk
+			if end > len(validRecords) {
+				end = len(validRecords)
+			}
+			chunk := validRecords[start:end]
+
+			valuePlaceholders := make([]string, len(chunk))
+			values := make([]interface{}, 0, len(chunk)*len(columns))
+			paramIndex := 1
+
+			for rIdx, rec := range chunk {
+				rowPH := make([]string, len(columns))
+				for cIdx, col := range columns {
+					rowPH[cIdx] = fmt.Sprintf("$%d", paramIndex)
+					paramIndex++
+					v, exists := rec[col]
+					if !exists {
+						values = append(values, nil)
+						continue
+					}
+					if config, ok := fieldConfigs[col]; ok {
+						values = append(values, dw.convertValueByFieldType(v, config.DataType))
+					} else {
+						values = append(values, dw.convertValueForDatabase(v))
+					}
+				}
+				valuePlaceholders[rIdx] = "(" + strings.Join(rowPH, ", ") + ")"
+			}
+
+			sql := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s%s",
+				fullTableName,
+				colList,
+				strings.Join(valuePlaceholders, ", "),
+				conflictClause)
+
+			res := tx.Exec(sql, values...)
+			if res.Error != nil {
+				return fmt.Errorf("写入数据到表 %s 失败: %w", fullTableName, res.Error)
+			}
+			insertedCount += res.RowsAffected
+		}
+		return nil
+	})
+
+	if err != nil {
+		return insertedCount, updatedCount, err
+	}
 	return insertedCount, updatedCount, nil
 }
 

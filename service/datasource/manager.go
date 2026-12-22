@@ -209,6 +209,8 @@ func (m *DefaultDataSourceManager) CreateTestInstance(dsType string) (DataSource
 	switch v := instance.(type) {
 	case *PostgreSQLDataSource:
 		v.BaseDataSource.SetResident(false)
+	case *MySQLDataSource:
+		v.BaseDataSource.SetResident(false)
 	case *HTTPAuthDataSource:
 		v.BaseDataSource.SetResident(false)
 	case *HTTPNoAuthDataSource:

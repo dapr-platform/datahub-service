@@ -13,8 +13,10 @@ package interface_executor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -345,79 +347,94 @@ func (fm *FieldMapper) InsertBatchDataWithTx(ctx context.Context, tx *gorm.DB, i
 		}
 	}
 
-	// 3. 插入数据（使用提供的事务）
+	// 3. 分块多行批量插入数据（使用提供的事务，避免逐行执行SQL）
+	const maxParams = 30000
 	var insertedRows int64
 	parseConfig := interfaceInfo.GetParseConfig()
 
+	mappedRows := make([]map[string]interface{}, 0, len(deduplicatedData))
+	colSet := make(map[string]struct{})
 	for i, row := range deduplicatedData {
-		if i == 0 {
-			slog.Debug("InsertBatchDataWithTx - 处理第一行数据", "row_index", i+1, "row_data", row)
-		} else if i%100 == 0 {
-			slog.Debug("InsertBatchDataWithTx - 已处理", "count", i+1)
-		}
-
-		// 应用parseConfig中的fieldMapping
 		mappedRow := fm.ApplyFieldMapping(row, parseConfig, i == 0)
-		if i == 0 {
-			slog.Debug("InsertBatchDataWithTx - 字段映射后的数据", "data", mappedRow)
+		if len(mappedRow) == 0 {
+			continue
 		}
-
-		// 构建插入SQL
-		columns := make([]string, 0, len(mappedRow))
-		placeholders := make([]string, 0, len(mappedRow))
-		values := make([]interface{}, 0, len(mappedRow))
-
-		for col, val := range mappedRow {
-			columns = append(columns, fmt.Sprintf(`"%s"`, col))
-			placeholders = append(placeholders, "?")
-			// 处理数据类型转换，基于字段配置
-			processedVal := fm.ProcessValueForDatabase(col, val, interfaceInfo, i == 0)
-			values = append(values, processedVal)
+		mappedRows = append(mappedRows, mappedRow)
+		for col := range mappedRow {
+			colSet[col] = struct{}{}
 		}
+	}
+	if len(mappedRows) == 0 || len(colSet) == 0 {
+		return 0, nil
+	}
 
-		// 构建插入SQL，使用 ON CONFLICT DO NOTHING 处理主键冲突
-		// 这样可以优雅地跳过数据源中的重复数据，避免同步失败
-		var insertSQL string
-		if len(primaryKeys) > 0 {
-			// 有主键时，使用 ON CONFLICT DO NOTHING
-			conflictColumns := make([]string, len(primaryKeys))
-			for idx, pk := range primaryKeys {
-				conflictColumns[idx] = fmt.Sprintf(`"%s"`, pk)
+	columns := make([]string, 0, len(colSet))
+	quotedColumns := make([]string, 0, len(colSet))
+	for col := range colSet {
+		columns = append(columns, col)
+	}
+	sort.Strings(columns)
+	for _, col := range columns {
+		quotedColumns = append(quotedColumns, fmt.Sprintf(`"%s"`, col))
+	}
+
+	conflictClause := ""
+	if len(primaryKeys) > 0 {
+		conflictColumns := make([]string, len(primaryKeys))
+		for idx, pk := range primaryKeys {
+			conflictColumns[idx] = fmt.Sprintf(`"%s"`, pk)
+		}
+		conflictClause = fmt.Sprintf(" ON CONFLICT (%s) DO NOTHING", strings.Join(conflictColumns, ", "))
+		slog.Info("InsertBatchDataWithTx - 使用 ON CONFLICT 策略，主键冲突时跳过", "primary_keys", primaryKeys)
+	}
+
+	rowsPerChunk := maxParams / len(columns)
+	if rowsPerChunk < 1 {
+		rowsPerChunk = 1
+	} else if rowsPerChunk > 1000 {
+		rowsPerChunk = 1000
+	}
+
+	rowPlaceholder := "(" + strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",") + ")"
+	colList := strings.Join(quotedColumns, ", ")
+
+	for start := 0; start < len(mappedRows); start += rowsPerChunk {
+		end := start + rowsPerChunk
+		if end > len(mappedRows) {
+			end = len(mappedRows)
+		}
+		chunk := mappedRows[start:end]
+
+		valuePlaceholders := make([]string, len(chunk))
+		values := make([]interface{}, 0, len(chunk)*len(columns))
+		for rowIdx, mappedRow := range chunk {
+			valuePlaceholders[rowIdx] = rowPlaceholder
+			debug := (start == 0 && rowIdx == 0)
+			for _, col := range columns {
+				val, exists := mappedRow[col]
+				if !exists {
+					values = append(values, nil)
+					continue
+				}
+				values = append(values, fm.ProcessValueForDatabase(col, val, interfaceInfo, debug))
 			}
-			insertSQL = fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO NOTHING",
-				fullTableName,
-				strings.Join(columns, ", "),
-				strings.Join(placeholders, ", "),
-				strings.Join(conflictColumns, ", "))
-		} else {
-			// 无主键时，使用普通 INSERT
-			insertSQL = fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)",
-				fullTableName,
-				strings.Join(columns, ", "),
-				strings.Join(placeholders, ", "))
 		}
 
-		if i == 0 {
-			slog.Debug("InsertBatchDataWithTx - 插入SQL", "value", insertSQL)
-			slog.Debug("InsertBatchDataWithTx - 插入参数", "data", values)
-			if len(primaryKeys) > 0 {
-				slog.Info("InsertBatchDataWithTx - 使用 ON CONFLICT 策略，主键冲突时跳过", "primary_keys", primaryKeys)
-			}
-		}
+		insertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s%s",
+			fullTableName,
+			colList,
+			strings.Join(valuePlaceholders, ", "),
+			conflictClause)
 
 		result := tx.Exec(insertSQL, values...)
 		if result.Error != nil {
-			slog.Error("InsertBatchDataWithTx - 插入数据失败", "error", result.Error)
-			slog.Error("InsertBatchDataWithTx - 失败的SQL", "message", insertSQL)
-			slog.Error("InsertBatchDataWithTx - 失败的参数", "data", values)
+			slog.Error("InsertBatchDataWithTx - 批量插入数据失败", "error", result.Error, "chunk_start", start, "chunk_size", len(chunk))
 			return 0, fmt.Errorf("插入数据失败: %w", result.Error)
 		}
-		
-		// 统计实际插入的行数（如果发生冲突，RowsAffected 会是 0）
 		insertedRows += result.RowsAffected
 	}
 
-	slog.Debug("InsertBatchDataWithTx - 成功插入", "count", insertedRows)
+	slog.Debug("InsertBatchDataWithTx - 成功批量插入", "count", insertedRows)
 	return insertedRows, nil
 }
 
@@ -575,15 +592,15 @@ func (fm *FieldMapper) convertValueByDataType(value interface{}, dataType, colum
 		return fm.convertToDate(value, debug)
 	case "time":
 		return fm.convertToTime(value, debug)
-	case "int", "integer", "int4":
+	case "int", "integer", "int4", "smallint", "int2", "tinyint", "mediumint":
 		return fm.convertToInteger(value, debug)
 	case "bigint", "int8":
 		return fm.convertToBigInt(value, debug)
-	case "decimal", "numeric", "float", "double", "float8":
+	case "decimal", "numeric", "float", "double", "double precision", "real", "float4", "float8":
 		return fm.convertToFloat(value, debug)
 	case "boolean", "bool":
 		return fm.convertToBoolean(value, debug)
-	case "varchar", "text", "char", "string":
+	case "varchar", "text", "longtext", "mediumtext", "tinytext", "character varying", "char", "string":
 		return fm.convertToString(value, debug)
 	case "json", "jsonb":
 		return fm.convertToJSON(value, debug)
@@ -713,8 +730,26 @@ func (fm *FieldMapper) convertToTime(value interface{}, debug bool) interface{} 
 // convertToInteger 转换为整数
 func (fm *FieldMapper) convertToInteger(value interface{}, debug bool) interface{} {
 	switch v := value.(type) {
-	case int, int32, int64:
+	case int, int8, int16, int32, int64:
 		return v
+	case uint:
+		return int64(v)
+	case uint8:
+		return int(v)
+	case uint16:
+		return int(v)
+	case uint32:
+		return int64(v)
+	case uint64:
+		return int64(v)
+	case json.Number:
+		if intVal, err := v.Int64(); err == nil {
+			return intVal
+		}
+		if floatVal, err := v.Float64(); err == nil {
+			return int(floatVal)
+		}
+		return v.String()
 	case float32, float64:
 		intVal := int(cast.ToFloat64(v))
 		if debug {
@@ -754,8 +789,18 @@ func (fm *FieldMapper) convertToBigInt(value interface{}, debug bool) interface{
 	switch v := value.(type) {
 	case int64:
 		return v
-	case int, int32:
-		return int64(cast.ToInt64(v))
+	case int, int8, int16, int32:
+		return cast.ToInt64(v)
+	case uint, uint8, uint16, uint32, uint64:
+		return int64(cast.ToUint64(v))
+	case json.Number:
+		if bigIntVal, err := v.Int64(); err == nil {
+			return bigIntVal
+		}
+		if uVal, err := strconv.ParseUint(v.String(), 10, 64); err == nil {
+			return int64(uVal)
+		}
+		return v.String()
 	case float32, float64:
 		bigIntVal := int64(cast.ToFloat64(v))
 		if debug {
@@ -856,14 +901,21 @@ func (fm *FieldMapper) convertToString(value interface{}, debug bool) interface{
 func (fm *FieldMapper) convertToJSON(value interface{}, debug bool) interface{} {
 	switch v := value.(type) {
 	case string:
-		// 如果已经是字符串，检查是否是有效的JSON
+		if strings.TrimSpace(v) == "" {
+			return nil
+		}
 		return v
 	case map[string]interface{}, []interface{}:
-		// 如果是map或slice，直接返回
+		if jsonBytes, err := json.Marshal(v); err == nil {
+			return string(jsonBytes)
+		}
 		return v
 	default:
-		// 其他类型转换为字符串
-		return cast.ToString(v)
+		str := cast.ToString(v)
+		if strings.TrimSpace(str) == "" {
+			return nil
+		}
+		return str
 	}
 }
 
@@ -1342,76 +1394,104 @@ func (fm *FieldMapper) UpsertBatchDataWithTx(ctx context.Context, tx *gorm.DB, i
 			"removed_count", len(data)-len(deduplicatedData))
 	}
 
-	// 3. 使用UPSERT插入或更新数据
+	// 3. 分块多行批量UPSERT插入或更新数据（避免逐行执行SQL）
+	const maxParams = 30000
 	var upsertedRows int64
 	parseConfig := interfaceInfo.GetParseConfig()
 
+	mappedRows := make([]map[string]interface{}, 0, len(deduplicatedData))
+	colSet := make(map[string]struct{})
 	for i, row := range deduplicatedData {
-		// 只对第一行和每100行输出调试信息
-		debug := (i == 0 || i%100 == 0)
-		if debug {
-			slog.Debug("UpsertBatchDataWithTx - 处理行数据", "row_index", i+1, "total", len(deduplicatedData))
-		}
-
-		// 应用字段映射
 		mappedRow := fm.ApplyFieldMapping(row, parseConfig, i == 0)
-		if i == 0 {
-			slog.Debug("UpsertBatchDataWithTx - 字段映射后的数据", "data", mappedRow)
+		if len(mappedRow) == 0 {
+			continue
 		}
-
-		// 构建UPSERT SQL (PostgreSQL: INSERT ... ON CONFLICT ... DO UPDATE)
-		columns := make([]string, 0, len(mappedRow))
-		placeholders := make([]string, 0, len(mappedRow))
-		values := make([]interface{}, 0, len(mappedRow))
-		updateParts := make([]string, 0, len(mappedRow))
-
-		for col, val := range mappedRow {
-			columns = append(columns, fmt.Sprintf(`"%s"`, col))
-			placeholders = append(placeholders, "?")
-			processedVal := fm.ProcessValueForDatabase(col, val, interfaceInfo, i == 0)
-			values = append(values, processedVal)
-
-			// 非主键字段才需要更新
-			isPrimaryKey := false
-			for _, pk := range primaryKeys {
-				if pk == col {
-					isPrimaryKey = true
-					break
-				}
-			}
-			if !isPrimaryKey {
-				updateParts = append(updateParts, fmt.Sprintf(`"%s" = EXCLUDED."%s"`, col, col))
-			}
+		mappedRows = append(mappedRows, mappedRow)
+		for col := range mappedRow {
+			colSet[col] = struct{}{}
 		}
-
-		// 构建冲突键（主键列表）
-		conflictKeys := make([]string, 0, len(primaryKeys))
-		for _, pk := range primaryKeys {
-			conflictKeys = append(conflictKeys, fmt.Sprintf(`"%s"`, pk))
-		}
-
-		// 构建UPSERT SQL
-		upsertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s",
-			fullTableName,
-			strings.Join(columns, ", "),
-			strings.Join(placeholders, ", "),
-			strings.Join(conflictKeys, ", "),
-			strings.Join(updateParts, ", "))
-
-		if i == 0 {
-			slog.Debug("UpsertBatchDataWithTx - UPSERT SQL", "value", upsertSQL)
-			slog.Debug("UpsertBatchDataWithTx - UPSERT参数", "data", values)
-		}
-
-		if err := tx.Exec(upsertSQL, values...).Error; err != nil {
-			slog.Error("UpsertBatchDataWithTx - UPSERT数据失败", "error", err)
-			slog.Error("UpsertBatchDataWithTx - 失败的SQL", "message", upsertSQL)
-			slog.Error("UpsertBatchDataWithTx - 失败的参数", "data", values)
-			return 0, fmt.Errorf("UPSERT数据失败: %w", err)
-		}
-		upsertedRows++
+	}
+	if len(mappedRows) == 0 || len(colSet) == 0 {
+		return 0, nil
 	}
 
-	slog.Debug("UpsertBatchDataWithTx - 成功UPSERT", "count", upsertedRows)
+	pkSet := make(map[string]bool, len(primaryKeys))
+	conflictKeys := make([]string, 0, len(primaryKeys))
+	for _, pk := range primaryKeys {
+		pkSet[pk] = true
+		conflictKeys = append(conflictKeys, fmt.Sprintf(`"%s"`, pk))
+	}
+
+	columns := make([]string, 0, len(colSet))
+	for col := range colSet {
+		columns = append(columns, col)
+	}
+	sort.Strings(columns)
+
+	quotedColumns := make([]string, 0, len(columns))
+	updateParts := make([]string, 0, len(columns))
+	for _, col := range columns {
+		quotedColumns = append(quotedColumns, fmt.Sprintf(`"%s"`, col))
+		if !pkSet[col] {
+			updateParts = append(updateParts, fmt.Sprintf(`"%s" = EXCLUDED."%s"`, col, col))
+		}
+	}
+
+	var conflictClause string
+	if len(updateParts) > 0 {
+		conflictClause = fmt.Sprintf(" ON CONFLICT (%s) DO UPDATE SET %s",
+			strings.Join(conflictKeys, ", "),
+			strings.Join(updateParts, ", "))
+	} else {
+		conflictClause = fmt.Sprintf(" ON CONFLICT (%s) DO NOTHING", strings.Join(conflictKeys, ", "))
+	}
+
+	rowsPerChunk := maxParams / len(columns)
+	if rowsPerChunk < 1 {
+		rowsPerChunk = 1
+	} else if rowsPerChunk > 1000 {
+		rowsPerChunk = 1000
+	}
+
+	rowPlaceholder := "(" + strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",") + ")"
+	colList := strings.Join(quotedColumns, ", ")
+
+	for start := 0; start < len(mappedRows); start += rowsPerChunk {
+		end := start + rowsPerChunk
+		if end > len(mappedRows) {
+			end = len(mappedRows)
+		}
+		chunk := mappedRows[start:end]
+
+		valuePlaceholders := make([]string, len(chunk))
+		values := make([]interface{}, 0, len(chunk)*len(columns))
+		for rowIdx, mappedRow := range chunk {
+			valuePlaceholders[rowIdx] = rowPlaceholder
+			debug := (start == 0 && rowIdx == 0)
+			for _, col := range columns {
+				val, exists := mappedRow[col]
+				if !exists {
+					values = append(values, nil)
+					continue
+				}
+				values = append(values, fm.ProcessValueForDatabase(col, val, interfaceInfo, debug))
+			}
+		}
+
+		upsertSQL := fmt.Sprintf("INSERT INTO %s (%s) VALUES %s%s",
+			fullTableName,
+			colList,
+			strings.Join(valuePlaceholders, ", "),
+			conflictClause)
+
+		result := tx.Exec(upsertSQL, values...)
+		if result.Error != nil {
+			slog.Error("UpsertBatchDataWithTx - 批量UPSERT数据失败", "error", result.Error, "chunk_start", start, "chunk_size", len(chunk))
+			return 0, fmt.Errorf("UPSERT数据失败: %w", result.Error)
+		}
+		upsertedRows += int64(len(chunk))
+	}
+
+	slog.Debug("UpsertBatchDataWithTx - 成功批量UPSERT", "count", upsertedRows)
 	return upsertedRows, nil
 }
